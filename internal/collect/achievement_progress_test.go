@@ -97,6 +97,42 @@ func TestAchievementProgressFromTheCounts(t *testing.T) {
 	}
 }
 
+// TestGalaxyBrainNeverFallsBelowTheTierGitHubGave: an answer whose acceptance
+// was taken back leaves the API's list and not the badge, so the tier the page
+// shows is the least the count can be. The other counts are read as they are,
+// and a count above the page's tier is never lowered to it.
+func TestGalaxyBrainNeverFallsBelowTheTierGitHubGave(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		slug               string
+		count, page        int
+		want, tier, agrees int
+		next, percent      any
+	}{
+		"one taken back at the top tier":   {"galaxy-brain", 31, 4, 32, 4, 1, 0, float64(100)},
+		"one taken back on the way":        {"galaxy-brain", 7, 2, 8, 2, 1, 16, float64(50)},
+		"more than the tier asks":          {"galaxy-brain", 40, 4, 40, 4, 1, 0, float64(100)},
+		"not on the page yet":              {"galaxy-brain", 1, 0, 1, 0, 1, 2, float64(50)},
+		"the page is behind the count":     {"galaxy-brain", 9, 1, 9, 2, 0, nil, nil},
+		"a tier the rule does not know":    {"galaxy-brain", 31, 5, 31, 3, 0, nil, nil},
+		"stars lost are a count that fell": {"starstruck", 120, 2, 120, 1, 0, nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			counts := achievementCounts{Answers: tc.count, TopStars: tc.count}
+			earned := []achievement{{Slug: tc.slug, Tier: tc.page}}
+			points := Achievements{Login: "jmrplens"}.progressPoints(earned, counts, testNow)
+			p := find(t, points, "gh_achievement_progress", map[string]string{"achievement": tc.slug})
+			if p.Fields["count"] != tc.want || p.Fields["tier_number"] != tc.tier || p.Fields["agrees"] != tc.agrees {
+				t.Errorf("fields = %v, want count %d, tier %d, agrees %d", p.Fields, tc.want, tc.tier, tc.agrees)
+			}
+			if p.Fields["next_threshold"] != tc.next || p.Fields["percent"] != tc.percent {
+				t.Errorf("fields = %v, want next %v, percent %v", p.Fields, tc.next, tc.percent)
+			}
+		})
+	}
+}
+
 // progressRow is what one row of gh_achievement_progress should read.
 type progressRow struct {
 	count, tier, next, pageTier, agrees int64
@@ -310,7 +346,8 @@ func TestCoauthoredWalkStopsAtTheCapOnOneDay(t *testing.T) {
 }
 
 // TestCoauthoredWalkHalvesAPageTheGatewayRefuses pins the answer to the
-// gateway's HTML 502: the same cursor, half the page, down to ten.
+// gateway's HTML 502: the same cursor, half the page, while it is larger than
+// ten.
 func TestCoauthoredWalkHalvesAPageTheGatewayRefuses(t *testing.T) {
 	t.Parallel()
 	f := newFixtureServer(t)
@@ -363,9 +400,113 @@ func TestCoauthoredWalkReportsATruncatedPullRequest(t *testing.T) {
 	}
 }
 
+// bigPull is a merged pull request of the walk whose commits run past the
+// first page: the hundred given carry no trailer, and the connection says
+// where the rest begin.
+func bigPull(id, mergedAt string, total int) string {
+	return fmt.Sprintf(`{"id":%q,"mergedAt":%q,"mergeCommit":{"message":"Big"},"commits":{"totalCount":%d,`+
+		`"pageInfo":{"hasNextPage":true,"endCursor":"MTAw"},"nodes":[{"commit":{"message":"work"}}]}}`, id, mergedAt, total)
+}
+
+// pullCommitsServer answers the walk with one search page of these nodes, and
+// each query for the rest of a pull request's commits from pages, keyed by
+// the node id and cursor asked, recording each key in order. A key with no
+// page is answered with a 502.
+func pullCommitsServer(t *testing.T, nodes []string, pages map[string]string) (*fixtureServer, func() []string) {
+	t.Helper()
+	f := newFixtureServer(t)
+	var mu sync.Mutex
+	var asked []string
+	f.graphQL(func(w http.ResponseWriter, _ *http.Request, query string, vars map[string]any) {
+		if strings.Contains(query, "query coauthoredPulls(") {
+			_, _ = fmt.Fprintf(w, `{"data":{"search":{"issueCount":%d,"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[%s]}}}`,
+				len(nodes), strings.Join(nodes, ","))
+			return
+		}
+		var aliases []string
+		for i := 0; vars[fmt.Sprintf("id%d", i)] != nil; i++ {
+			key := fmt.Sprintf("%v@%v", vars[fmt.Sprintf("id%d", i)], vars[fmt.Sprintf("after%d", i)])
+			mu.Lock()
+			asked = append(asked, key)
+			mu.Unlock()
+			page, ok := pages[key]
+			if !ok {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			aliases = append(aliases, fmt.Sprintf(`"p%d":{"commits":%s}`, i, page))
+		}
+		_, _ = fmt.Fprintf(w, `{"data":{%s}}`, strings.Join(aliases, ","))
+	})
+	return f, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), asked...)
+	}
+}
+
+// TestCoauthoredWalkReadsTheCommitsPastTheFirstHundred follows a pull request
+// whose commits run past the hundred the search page carries to the end of
+// them. Measured on 2026-09-28, the three pull requests of the production
+// account over a hundred commits, 143, 144 and 248, made its count a floor on
+// every pass, and reading the rest of their commits found no trailer in any:
+// the count was exact and the warning a false alarm. Here one of 150 commits
+// carries the trailer on its second page and is counted, settled since it
+// merged before today, and one of 250 with none anywhere is read to its third
+// page and is neither counted nor a floor.
+func TestCoauthoredWalkReadsTheCommitsPastTheFirstHundred(t *testing.T) {
+	t.Parallel()
+	f, asked := pullCommitsServer(t, []string{
+		bigPull("PR_a", "2020-01-01T10:00:00Z", 150),
+		bigPull("PR_b", "2020-01-01T11:00:00Z", 250),
+	}, map[string]string{
+		"PR_a@MTAw": `{"pageInfo":{"hasNextPage":false,"endCursor":"MTUw"},"nodes":[{"commit":{"message":"work"}},` +
+			`{"commit":{"message":"pair\n\nCo-authored-by: A <a@example.com>"}}]}`,
+		"PR_b@MTAw": `{"pageInfo":{"hasNextPage":true,"endCursor":"MjAw"},"nodes":[{"commit":{"message":"work"}}]}`,
+		"PR_b@MjAw": `{"pageInfo":{"hasNextPage":false,"endCursor":"MjUw"},"nodes":[{"commit":{"message":"work"}}]}`,
+	})
+	day := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	w := coauthoredWalk{login: "o", today: day.AddDate(0, 0, 1)}
+	if err := w.walk(ctx(t), f.Client, day, day); err != nil {
+		t.Fatal(err)
+	}
+	if w.pulls != 1 || w.settled != 1 || w.truncated != 0 {
+		t.Errorf("pulls = %d, settled = %d, truncated = %d, want 1, 1 and 0: every commit was read", w.pulls, w.settled, w.truncated)
+	}
+	if got := strings.Join(asked(), " "); got != "PR_a@MTAw PR_b@MTAw PR_b@MjAw" {
+		t.Errorf("asked for the commits of %s, want both from the hundredth in one query and the longer one on", got)
+	}
+}
+
+// TestCoauthoredWalkKeepsAPullRequestItCouldNotReadAsAFloor asks for the rest
+// of a pull request's commits and is refused: that pull request stays a floor,
+// as it was when nothing past the first page was asked for, and the walk goes
+// on with the count it has.
+func TestCoauthoredWalkKeepsAPullRequestItCouldNotReadAsAFloor(t *testing.T) {
+	t.Parallel()
+	f, asked := pullCommitsServer(t, []string{
+		bigPull("PR_a", "2020-01-01T10:00:00Z", 150),
+		`{"id":"PR_c","mergedAt":"2020-01-01T12:00:00Z","mergeCommit":{"message":"Pair\n\nCo-authored-by: A <a@example.com>"},` +
+			`"commits":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":"MQ"},"nodes":[{"commit":{"message":"work"}}]}}`,
+	}, nil)
+	day := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	w := coauthoredWalk{login: "o", today: day.AddDate(0, 0, 1)}
+	if err := w.walk(ctx(t), f.Client, day, day); err != nil {
+		t.Fatalf("walk = %v, want the refused pull request kept as a floor and the walk finished", err)
+	}
+	if w.pulls != 1 || w.truncated != 1 || w.settledTruncated != 1 {
+		t.Errorf("pulls = %d, truncated = %d, settled truncated = %d, want 1, 1 and 1", w.pulls, w.truncated, w.settledTruncated)
+	}
+	if got := strings.Join(asked(), " "); got != "PR_a@MTAw" {
+		t.Errorf("asked for the commits of %q, want the pull request past its first page, once", got)
+	}
+}
+
 // TestAchievementsWriteTheBadgesWhenTheCountsFail pins what a refused count
-// costs: the progress rows of the day, said through Warn, and never the
-// badges the page already gave.
+// costs: the progress rows of this pass, said through Warn, and never the
+// badges the page already gave. The warning names the pass and not the day:
+// the family runs every hour, so the day's rows are whatever an earlier pass
+// wrote and the next pass writes them again.
 func TestAchievementsWriteTheBadgesWhenTheCountsFail(t *testing.T) {
 	t.Parallel()
 	for name, answer := range map[string]http.HandlerFunc{
@@ -373,7 +514,7 @@ func TestAchievementsWriteTheBadgesWhenTheCountsFail(t *testing.T) {
 			_, _ = w.Write([]byte(`{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`))
 		},
 		"the counts without the user": func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte(`{"data":{"pulls":{"issueCount":1},"answers":{"discussionCount":0},"user":null}}`))
+			_, _ = w.Write([]byte(`{"data":{"pulls":{"issueCount":1},"answers":{"repositoryDiscussionComments":{"totalCount":0}},"user":null}}`))
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -390,13 +531,13 @@ func TestAchievementsWriteTheBadgesWhenTheCountsFail(t *testing.T) {
 			if got := byMeasurement(points); len(got["gh_achievement"]) != 8 || len(got["gh_achievement_progress"]) != 0 {
 				t.Errorf("got %d badges and %d progress rows, want 8 and none", len(got["gh_achievement"]), len(got["gh_achievement_progress"]))
 			}
-			if len(warned) != 1 || !strings.Contains(warned[0], "no progress rows today") {
-				t.Errorf("warned %q, want the missing rows said once", warned)
+			if len(warned) != 1 || !strings.Contains(warned[0], "no progress rows this pass") {
+				t.Errorf("warned %q, want the missing rows of this pass said once", warned)
 			}
 		})
 	}
 
-	// And a walk that fails after the counts came back is the same day
+	// And a walk that fails after the counts came back is the same pass
 	// without progress rows.
 	t.Run("the walk refused", func(t *testing.T) {
 		t.Parallel()
@@ -418,8 +559,8 @@ func TestAchievementsWriteTheBadgesWhenTheCountsFail(t *testing.T) {
 		if got := byMeasurement(points); len(got["gh_achievement"]) != 8 || len(got["gh_achievement_progress"]) != 0 {
 			t.Errorf("got %d badges and %d progress rows, want 8 and none", len(got["gh_achievement"]), len(got["gh_achievement_progress"]))
 		}
-		if len(warned) != 1 || !strings.Contains(warned[0], "co-authored pull requests unavailable") {
-			t.Errorf("warned %q", warned)
+		if len(warned) != 1 || warned[0] != "co-authored pull requests unavailable, no progress rows this pass" {
+			t.Errorf("warned %q, want the missing rows of this pass said once", warned)
 		}
 	})
 }
@@ -465,5 +606,188 @@ func TestAchievementProgressForABadgeNotOnThePage(t *testing.T) {
 	}
 	if p.Fields["name"] != "Galaxy Brain" || hasField(p, "image") {
 		t.Errorf("a badge off the page has its name from the table and no image: %v", p.Fields)
+	}
+}
+
+// tallyServer serves the recorded page, the counts of an account created on
+// 2026-09-01 and every query of the walk as the one page given, and records
+// the merged: range of each walk query.
+func tallyServer(t *testing.T, walk string) (*fixtureServer, func() []string) {
+	t.Helper()
+	f := newFixtureServer(t)
+	achievementsPage(f, "jmrplens", func() string { return recordedAchievements(t) })
+	var mu sync.Mutex
+	var asked []string
+	f.graphQL(func(w http.ResponseWriter, _ *http.Request, query string, vars map[string]any) {
+		if strings.Contains(query, "query achievementCounts(") {
+			_, _ = w.Write([]byte(`{"data":{"pulls":{"issueCount":1847},"answers":{"repositoryDiscussionComments":{"totalCount":6}},"user":{"createdAt":"2026-09-01T09:00:00Z","repositories":{"nodes":[{"stargazerCount":113}]}}}}`))
+			return
+		}
+		q, _ := vars["query"].(string)
+		mu.Lock()
+		asked = append(asked, mergedRange.FindStringSubmatch(q)[1])
+		mu.Unlock()
+		_, _ = w.Write([]byte(walk))
+	})
+	return f, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), asked...)
+	}
+}
+
+// tallyWalk is the page tallyServer answers the walk with: on the day before
+// testNow, one co-authored pull request and one without; on testNow's own
+// day, one more co-authored, which the day's row counts and the tally leaves
+// to the next pass.
+const tallyWalk = `{"data":{"search":{"issueCount":3,"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[` +
+	`{"mergedAt":"2026-09-07T12:00:00Z","mergeCommit":{"message":"Pair\n\nCo-authored-by: A <a@example.com>"},"commits":{"totalCount":1,"nodes":[{"commit":{"message":"work"}}]}},` +
+	`{"mergedAt":"2026-09-07T13:00:00Z","mergeCommit":{"message":"Solo"},"commits":{"totalCount":1,"nodes":[{"commit":{"message":"work"}}]}},` +
+	`{"mergedAt":"2026-09-08T09:00:00Z","mergeCommit":{"message":"Pair\n\nCo-authored-by: B <b@example.com>"},"commits":{"totalCount":1,"nodes":[{"commit":{"message":"work"}}]}}` +
+	`]}}}`
+
+// TestCoauthoredCountIsAddedToOrWalkedWhole pins when a pass adds the days
+// since the tally to it and when it walks the whole history instead: a
+// tally made by this rule, dated before today and walked whole less than a
+// week ago is added to; no tally, one of another rule, one whose whole walk
+// is a week old, one dated today or later and a backfill are walked whole,
+// and the count starts again from what that walk finds, since the whole walk
+// exists to let a count go down.
+func TestCoauthoredCountIsAddedToOrWalkedWhole(t *testing.T) {
+	t.Parallel()
+	d := func(day int) time.Time { return time.Date(2026, 9, day, 0, 0, 0, 0, time.UTC) }
+	kept := CoauthoredTally{Count: 10, Through: d(6), Rule: coauthoredRule, WalkedWhole: d(3)}
+	with := func(change func(*CoauthoredTally)) CoauthoredTally {
+		c := kept
+		change(&c)
+		return c
+	}
+	// The walk finds two co-authored pull requests, one of them on today.
+	wholeWalk := CoauthoredTally{Count: 1, Through: d(7), Rule: coauthoredRule, WalkedWhole: d(8)}
+	for name, tc := range map[string]struct {
+		tally     CoauthoredTally
+		backfill  bool
+		asked     string
+		row       int64
+		leftAfter CoauthoredTally
+	}{
+		"no tally":           {CoauthoredTally{}, false, "2026-09-01..2026-09-08", 2, wholeWalk},
+		"a tally to add to":  {kept, false, "2026-09-07..2026-09-08", 12, CoauthoredTally{Count: 11, Through: d(7), Rule: coauthoredRule, WalkedWhole: d(3)}},
+		"six days on":        {with(func(c *CoauthoredTally) { c.WalkedWhole = d(2) }), false, "2026-09-07..2026-09-08", 12, CoauthoredTally{Count: 11, Through: d(7), Rule: coauthoredRule, WalkedWhole: d(2)}},
+		"a week on":          {with(func(c *CoauthoredTally) { c.WalkedWhole = d(1) }), false, "2026-09-01..2026-09-08", 2, wholeWalk},
+		"another rule":       {with(func(c *CoauthoredTally) { c.Rule = coauthoredRule + 1 }), false, "2026-09-01..2026-09-08", 2, wholeWalk},
+		"a tally from today": {with(func(c *CoauthoredTally) { c.Through = d(8) }), false, "2026-09-01..2026-09-08", 2, wholeWalk},
+		"a backfill":         {kept, true, "2026-09-01..2026-09-08", 2, wholeWalk},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f, asked := tallyServer(t, tallyWalk)
+			tally := tc.tally
+			a := Achievements{Login: "jmrplens", WebBase: f.srv.URL, Coauthored: &tally, Whole: tc.backfill}
+			points, err := a.Collect(ctx(t), f.Client, testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := asked(); len(got) != 1 || got[0] != tc.asked {
+				t.Errorf("walked %q, want %s", got, tc.asked)
+			}
+			p := find(t, points, "gh_achievement_progress", map[string]string{"achievement": "pair-extraordinaire"})
+			if got := fieldInt(t, p, "count"); got != tc.row {
+				t.Errorf("the row counts %d, want %d", got, tc.row)
+			}
+			if tally != tc.leftAfter {
+				t.Errorf("the tally left is %+v, want %+v", tally, tc.leftAfter)
+			}
+		})
+	}
+}
+
+// A walk that fails leaves the tally as it was: some of its days may have
+// been counted and others not, and the next pass asks for all of them.
+func TestCoauthoredTallyOutlivesAFailedWalk(t *testing.T) {
+	t.Parallel()
+	f, _ := tallyServer(t, `{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`)
+	before := CoauthoredTally{Count: 10, Through: time.Date(2026, 9, 6, 0, 0, 0, 0, time.UTC), Rule: coauthoredRule, WalkedWhole: time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC)}
+	tally := before
+	points, err := Achievements{Login: "jmrplens", WebBase: f.srv.URL, Coauthored: &tally}.Collect(ctx(t), f.Client, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(byMeasurement(points)["gh_achievement_progress"]); n != 0 {
+		t.Errorf("%d progress rows from a walk that failed", n)
+	}
+	if tally != before {
+		t.Errorf("the tally became %+v, want it untouched", tally)
+	}
+}
+
+// A floor the tally carries is still a floor after a pass that found nothing
+// truncated, and one found before today is added to it; one found today is
+// said and left to the next pass, which walks that day again.
+func TestCoauthoredTallyKeepsItsFloor(t *testing.T) {
+	t.Parallel()
+	big := func(merged string) string {
+		return `{"mergedAt":"` + merged + `","mergeCommit":{"message":"Big"},"commits":{"totalCount":140,"nodes":[{"commit":{"message":"work"}}]}}`
+	}
+	for name, tc := range map[string]struct {
+		walk      string
+		truncated int
+	}{
+		"nothing truncated since": {tallyWalk, 1},
+		"one truncated yesterday": {`{"data":{"search":{"issueCount":1,"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[` + big("2026-09-07T12:00:00Z") + `]}}}`, 2},
+		"one truncated today":     {`{"data":{"search":{"issueCount":1,"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[` + big("2026-09-08T12:00:00Z") + `]}}}`, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f, _ := tallyServer(t, tc.walk)
+			tally := CoauthoredTally{Count: 10, Through: time.Date(2026, 9, 6, 0, 0, 0, 0, time.UTC), Truncated: 1, Rule: coauthoredRule, WalkedWhole: time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC)}
+			var warned []string
+			a := Achievements{Login: "jmrplens", WebBase: f.srv.URL, Coauthored: &tally, Warn: func(msg string, _ ...any) { warned = append(warned, msg) }}
+			if _, err := a.Collect(ctx(t), f.Client, testNow); err != nil {
+				t.Fatal(err)
+			}
+			if len(warned) != 1 || warned[0] != "co-authored pull request count is a floor" {
+				t.Errorf("warned %q, want the floor said", warned)
+			}
+			if tally.Truncated != tc.truncated {
+				t.Errorf("the tally keeps %d truncated, want %d", tally.Truncated, tc.truncated)
+			}
+		})
+	}
+}
+
+// TestCoauthoredWalkHalvesABatchGitHubCouldNotFinish: the commits past the
+// first hundred are read for several pull requests in one query, and a batch
+// GitHub gave up on is asked again in halves, down to one pull request a
+// query, with the same outcome as the batch would have had.
+func TestCoauthoredWalkHalvesABatchGitHubCouldNotFinish(t *testing.T) {
+	t.Parallel()
+	f, asked := pullCommitsServer(t, []string{
+		bigPull("PR_a", "2020-01-01T10:00:00Z", 150),
+		bigPull("PR_b", "2020-01-01T11:00:00Z", 250),
+	}, map[string]string{
+		"PR_a@MTAw": `{"pageInfo":{"hasNextPage":false,"endCursor":"MTUw"},"nodes":[{"commit":{"message":"work"}},` +
+			`{"commit":{"message":"pair\n\nCo-authored-by: A <a@example.com>"}}]}`,
+		"PR_b@MTAw": `{"pageInfo":{"hasNextPage":true,"endCursor":"MjAw"},"nodes":[{"commit":{"message":"work"}}]}`,
+		"PR_b@MjAw": `{"pageInfo":{"hasNextPage":false,"endCursor":"MjUw"},"nodes":[{"commit":{"message":"work"}}]}`,
+	})
+	inner := f.graphql
+	f.graphQL(func(w http.ResponseWriter, r *http.Request, query string, vars map[string]any) {
+		if strings.Contains(query, "query coauthoredCommits(") && strings.Contains(query, "p1:") {
+			gatewayGaveUp(w)
+			return
+		}
+		inner(w, r, query, vars)
+	})
+	day := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	w := coauthoredWalk{login: "o", today: day.AddDate(0, 0, 1)}
+	if err := w.walk(ctx(t), f.Client, day, day); err != nil {
+		t.Fatal(err)
+	}
+	if w.pulls != 1 || w.settled != 1 || w.truncated != 0 {
+		t.Errorf("pulls = %d, settled = %d, truncated = %d, want 1, 1 and 0, as one batch would have", w.pulls, w.settled, w.truncated)
+	}
+	if got := strings.Join(asked(), " "); got != "PR_a@MTAw PR_b@MTAw PR_b@MjAw" {
+		t.Errorf("asked for the commits of %s, want each pull request alone and the longer one on", got)
 	}
 }

@@ -172,7 +172,7 @@ function readSinks() {
 		.filter((entry) => !settings.has(entry.key));
 	const build = blockAfter(
 		read("cmd/ghchronicle/main.go"),
-		"func buildSinks(cfg *config.Config, log *slog.Logger, oneShot bool) ([]sink.Sink, error) {",
+		"func buildSinks(cfg *config.Config, log *slog.Logger, oneShot, keep bool) ([]sink.Sink, *sink.Ledger, error) {",
 	);
 	const sinkDir = path.join(repo, "internal/sink");
 	const sources = fs
@@ -1279,8 +1279,20 @@ for (const sink of sinks) {
  * were never asked about.
  */
 const NUMBER_WORDS = {
-	en: { 22: "twenty-two" },
-	es: { 22: "veintidós" },
+	en: {
+		25: "twenty-five",
+		26: "twenty-six",
+		27: "twenty-seven",
+		28: "twenty-eight",
+		29: "twenty-nine",
+	},
+	es: {
+		25: "veinticinco",
+		26: "veintiséis",
+		27: "veintisiete",
+		28: "veintiocho",
+		29: "veintinueve",
+	},
 };
 
 /** @param {number} count @param {"en"|"es"} locale @returns {string} */

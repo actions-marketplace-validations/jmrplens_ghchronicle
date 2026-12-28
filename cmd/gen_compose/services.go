@@ -10,7 +10,7 @@ import "strings"
 // account in it.
 const grafanaService = `
   grafana:
-    image: grafana/grafana:12.3.0
+    image: grafana/grafana:13.4
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-ghchronicle}
     ports:
@@ -61,7 +61,9 @@ func (c Combination) storeService() string {
 	case "postgres":
 		return `
   postgres:
-    image: postgres:18.6-alpine
+    # A volume 18 wrote is refused by 19, and left as it was: the Docker page
+    # says how to carry it over, under "From PostgreSQL 18 to 19".
+    image: postgres:19-alpine
     environment:
       POSTGRES_USER: ghchronicle
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ghchronicle}

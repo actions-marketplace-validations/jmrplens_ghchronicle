@@ -11,24 +11,25 @@ cuál acaba de cargar en la cabecera `x-ratelimit-resource`.
 
 ## Los tres que importan aquí
 
-| Cubo      | Límite               | Lo gasta                                                         |
-| --------- | -------------------- | ---------------------------------------------------------------- |
-| `core`    | 5000 por hora        | Toda llamada REST                                                |
-| `graphql` | 5000 puntos por hora | Las consultas de cuenta, commits, discusiones, etiquetas e hitos, y desde el 2026-09-11 las estrellas y forks más nuevos, la lista de estrellas dadas, las búsquedas de outbound y diez de los once contadores de totals |
-| `search`  | 30 por minuto        | El contador de commits de `totals`, y nada más: la búsqueda GraphQL no tiene tipo COMMIT |
+| Cubo      | Límite               | Lo gasta                                                                                                                                                                                                                                                                |
+| --------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `core`    | 5000 por hora        | Toda llamada REST                                                                                                                                                                                                                                                       |
+| `graphql` | 5000 puntos por hora | Toda consulta GraphQL: las pull requests e issues, la cuenta, los commits, las discusiones, los despliegues y el resto, a los que la [tabla de coste](/ghchronicle/es/api/cost/) pone precio familia a familia, y la consulta que pregunta qué repositorios se movieron |
+| `search`  | 30 por minuto        | El contador de commits de `totals`, y nada más: la búsqueda GraphQL no tiene tipo COMMIT                                                                                                                                                                                |
 
-Dos más los carga una familia cada uno: `webhook_deliveries` (500 por minuto)
-por la lista de entregas de cada hook en `settings`, y `dependency_sbom` (100
-por minuto) por el SBOM en `deps`. Ninguno de los dos está entre los quince que
-informa `/rate_limit`; existen solo en las cabeceras de los endpoints que los
-cargan, y los dos se nombran en la [tabla de coste](/ghchronicle/es/api/cost/)
-donde aplican. El freno mira los tres de arriba, no el cubo que se cargó en
-último lugar, lo que importa por la razón de abajo.
+Tres más los carga una familia cada uno: `webhook_deliveries` (500 por minuto)
+por la lista de entregas de cada hook en `settings`, `dependency_sbom` (100 por
+minuto) por pedir un informe SBOM en `deps`, y `mission_control` (60 por hora)
+por las tareas del agente de Copilot en `profile`. Ninguno está entre los
+quince que informa `/rate_limit`; existen solo en las cabeceras de los
+endpoints que los cargan, y los tres se nombran en la [tabla de
+coste](/ghchronicle/es/api/cost/) donde aplican. El freno mira el cubo al que
+se cargará la petición, los tres de arriba y `mission_control`, no el cubo que
+se cargó en último lugar, lo que importa por la razón de abajo.
 
 ## El freno
 
-`github.reserve_rate` es cuántas llamadas no se gastan nunca. Por omisión son
-500. El colector detiene una familia antes que cruzar esa línea, para que lo
+`github.reserve_rate` es cuántas llamadas no se gastan nunca. Por omisión son 500. El colector detiene una familia antes que cruzar esa línea, para que lo
 demás que use el mismo token siga funcionando.
 
 ```yaml
@@ -65,8 +66,10 @@ rápidas para el número de repositorios; ver
 
 ## Los ETags, y por qué un 304 es gratis
 
-Cada respuesta se cachea por su ETag. Una petición repetida envía
-`If-None-Match`, y GitHub responde 304 Not Modified cuando nada ha cambiado.
+Cada respuesta se cachea por su ETag, salvo un informe SBOM, que GitHub hace de
+nuevo cada vez que se le pide, y lo que se lee del almacenamiento de objetos.
+Una petición repetida envía `If-None-Match`, y GitHub responde 304 Not Modified
+cuando nada ha cambiado.
 
 **Un 304 no cuesta cuota en absoluto.** Eso no es un detalle de optimización, es
 lo que hace asequibles las cadencias cortas. La mayor parte de lo que esto
@@ -91,8 +94,8 @@ repetición como la misma respuesta que la original. Cada entrada se indexa por
 la URL y por el tipo que la decodificó, así que la única URL que dos
 colectores leen de forma distinta, `GET /repos/{owner}/{repo}` (cuatro
 indicadores para el descubrimiento de un repositorio nombrado en
-`targets.repos`, cuarenta campos para la familia repo), tiene una entrada por
-lector y ninguno recibe la del otro.
+`targets.repos` que ningún listado devolvió, cuarenta campos para la familia
+repo), tiene una entrada por lector y ninguno recibe la del otro.
 
 La caché está acotada, y la cota son 256 MB. Es un LRU, y a cada entrada se le
 cobran los bytes que guarda más doscientos por la casilla del mapa, el elemento
@@ -110,12 +113,26 @@ caché se llena, que es el número que hay que saber antes de meter el proceso e
 un contenedor con límite de memoria: puede retener esa cantidad de cuerpos
 decodificados además de su propia huella.
 
+La caché sobrevive al proceso. Lo que se pidió dentro del doble de la cadencia
+más larga se guarda en [un fichero junto al fichero de
+estado](/ghchronicle/es/configuration/#la-caché-que-hay-a-su-lado), escrito como
+mucho cada cinco minutos mientras el recolector corre y una vez más cuando se
+para, y un reinicio lo vuelve a leer, así que su primera pasada pregunta con los
+validadores que guardó la anterior. Antes de ese fichero, la primera pasada tras
+un reinicio del servicio del autor hizo 130 peticiones y ninguna recibió un 304.
+Cada entrada se guarda bajo un resumen de todo lo que decodifica su tipo y no
+bajo el nombre del tipo, así que una actualización que cambia lo que lee un
+colector vuelve a pedir enteras las URL de ese colector en lugar de responderlas
+con un cuerpo guardado sin el campo nuevo.
+
 ## Un rechazo también se recuerda
 
 Un 403 o un 404 es como GitHub dice que una función está apagada: Dependabot en
 un repositorio que no lo usa, code scanning donde nunca se activó, un foro en un
-repositorio con las discusiones apagadas. Eso no es un error, y el colector lo
-convierte en "aquí no hay nada".
+repositorio con las discusiones apagadas, el perfil de comunidad de un fork, que
+GitHub no sirve en absoluto (los 28 forks de la cuenta en la que se midió
+respondieron 404, y los otros 39 repositorios 200). Eso no es un error, y el
+colector lo convierte en "aquí no hay nada".
 
 Lo que no es, es gratis. Un rechazo no lleva ETag, así que donde una página que
 no ha cambiado no cuesta nada, una función apagada se cobra entera en cada
@@ -126,12 +143,116 @@ Dos consecuencias que conviene saber:
 
 - Enciende una función y se nota como muy tarde al día siguiente, no en la
   pasada siguiente.
-- Reiniciar el proceso vuelve a preguntar en el acto. La memoria vive en el
-  proceso, como la caché de ETags, no en el fichero de estado.
+- Reiniciar el proceso no vuelve a preguntar. Los rechazos se guardan con la
+  caché de ETags en [el fichero junto al fichero de
+  estado](/ghchronicle/es/configuration/#la-caché-que-hay-a-su-lado), cada uno
+  hasta el final de su propio día, y borrar ese fichero es la manera de volver a
+  preguntar en el acto.
 
 Una cuota agotada también es un 403 y nunca se recuerda como tal: el cliente lo
 tipa aparte precisamente para que un límite de peticiones no se lea como una
 función apagada.
+
+## Una respuesta que GitHub no pudo terminar se pregunta una vez más
+
+Cuatro estados dicen que GitHub no terminó una respuesta: un `502` o un `504`
+es la pasarela que tiene delante rindiéndose con una respuesta que no volvió a
+tiempo, un `500` es la propia aplicación la que se rinde, y un `503` es un
+servidor que no pudo atender la petición en ese momento. Los cuatro son
+intermitentes. Medido en las pasadas de la propia cuenta del autor entre el
+2026-09-11 y el 2026-09-29, de 457.098 peticiones REST GitHub respondió 50 con
+un `502`, cada uno tras diez a once segundos, 2 con un `504` y 9 con un `500`.
+Siete de esos `500` fueron el listado de artefactos del repositorio con la
+historia de artefactos más larga, tras ocho segundos y medio: el mismo listado
+lento, rindiéndose en el límite de la propia aplicación y no en el de la
+pasarela. El tamaño de la página no es la causa: pedir un artefacto tardó lo
+mismo que pedir cien.
+
+Así que una petición REST que responde cualquiera de los cuatro se pregunta una
+vez más, dos segundos después, antes de que el colector se entere. De los 21
+`502` y `504` que se volvieron a preguntar así desde la 2.6.0, 20 obtuvieron
+respuesta. Un `500` solo se ha vuelto a preguntar así a mano, una vez, y
+respondió `500` otra vez; se vuelve a preguntar de todos modos, porque es el
+mismo listado rindiéndose un paso más adentro, y un reintento que falla cuesta
+lo mismo que el de un `502`. Esa segunda petición cumple tres cosas:
+
+- **Se cobra.** Un `500` y un `502` cuestan cada uno una petición de `core`,
+  incluso cuando se preguntan de forma condicional, donde un `304` no cuesta
+  nada. Así que el reintento pasa por el freno como cualquier otra petición, y
+  un presupuesto que ya está en su reserva no se gasta en él.
+- **Es condicional.** Lleva el mismo `If-None-Match` que la primera, así que una
+  página que no ha cambiado sigue volviendo como un `304` gratuito.
+- **Es la única.** Cada intento puede retener a la familia diez segundos, y una
+  petición que falla dos veces se registra y se deja para la pasada siguiente,
+  como antes. Lo que el colector leyó antes se conserva en cualquier caso.
+
+El log de un job fallido, y un informe SBOM cuando está listo, son dos
+peticiones: la API responde con una redirección, que se cobra, y el
+almacenamiento de objetos envía el contenido. Cuando el almacenamiento responde
+uno de los cuatro, se vuelve a preguntar solo al almacenamiento, en la misma URL
+firmada y sin freno, porque no es la API de GitHub y no gasta presupuesto. A la API no se le pide una redirección nueva.
+Si no se puede llegar al almacenamiento, el error nombra la ruta de la API y no
+la URL firmada, con la que quien lea el log o un destino podría descargar el
+documento mientras siga viva.
+
+Una consulta GraphQL se vuelve a preguntar una vez más del mismo modo, dos
+segundos después y pasando por el freno, con una respuesta excluida. GitHub
+documenta su tiempo límite de GraphQL como un `502` o un `504` cuando una
+consulta lleva más de diez segundos en marcha, y esa es una consulta demasiado
+grande para una sola petición. El resto de los cuatro se vuelven a preguntar
+tal cual, sobre la misma página: un `500`, un `503`, y un `502` o un `504` que
+volvió antes de diez segundos, que no puede ser ese tiempo límite. Medido en
+las mismas pasadas, de 66.821 consultas GitHub respondió 42 con un `502` tras
+10,45 a 11,20 segundos, 9 con un `504` tras 11,03 a 11,23, y 3 con un `503`
+tras 0,70 a 1,08 segundos. Cada una de esas tres costó un punto y era una
+página de un historial de commits, y por eso un fallo rápido no se lee como
+una consulta demasiado grande: el recorrido de commits tomaba entonces una
+como el final de lo que podía leer, y cada una de las tres detuvo ahí su
+recorrido y lo dio por bueno. Una consulta que falla dos veces es un fallo que el colector
+informa, y la pasada siguiente vuelve a preguntar; también lo es una respuesta
+que no es JSON y no es ese tiempo límite, que no es respuesta GraphQL alguna.
+
+Lo que no se vuelve a preguntar:
+
+- **Una negativa.** Cualquier `4xx`, y un `501` o un `505`, es la respuesta que
+  la misma petición recibe cada vez. Un presupuesto agotado le toca esperarlo
+  al freno.
+- **Una petición que no recibió ninguna respuesta.** El único tipo medido fue
+  un nombre que no se pudo resolver, seis veces, tres de ellas camino del
+  almacenamiento del log de un job. Cada una tardó diez segundos en fallar, que
+  es el resolvedor preguntando dos veces a cada servidor antes de rendirse, así
+  que la resolución ya se había vuelto a preguntar. No apareció ninguna conexión
+  rechazada ni reiniciada, ni una negociación TLS que agotara su tiempo, y una
+  petición cuya conexión persistente se cerró antes de responderla la vuelve a
+  enviar el propio cliente HTTP de Go.
+- **El tiempo límite de GraphQL de GitHub.** Un `502` o un `504` a una
+  consulta que estuvo diez segundos en marcha significa una consulta demasiado
+  grande para responderla en ellos, con la que la misma consulta volvería a
+  toparse. También lo es una respuesta de cualquier estado cuyo cuerpo deja de
+  llegar, vacío o cortado, pasados diez segundos. El log del proxy de
+  producción hasta el 2026-12-09 guarda diez respuestas así, cada una un `200`
+  tras 11,13 a 11,19 segundos, junto a 201 `502` y `504` tras 10,38 a 11,75, y
+  ningún cuerpo que se acabara antes, que sigue siendo un fallo. Ese `200` es
+  como el proxy de registro con el que se tomó el log entrega una respuesta
+  cuyo cuerpo se detuvo, terminado o reiniciado por igual, así que cuenta un
+  cuerpo que deja de llegar de cualquier forma, también un flujo reiniciado,
+  pero no uno que este cliente dejó de leer en su propio plazo. Hasta 2.10.0
+  cada una de las diez era un fallo, así que su recorrido no reducía la página
+  a la mitad y perdía el repositorio en esa pasada. Los recorridos de pull
+  requests, de commits y de pull requests en coautoría vuelven a preguntar
+  sobre el mismo cursor con media página mientras
+  sea mayor que diez, así que una página de cincuenta se vuelve a pedir con
+  veinticinco, doce y seis, y una consulta sobre varios repositorios a la vez se
+  vuelve a preguntar con la mitad de ellos, hasta uno. Lo que aún agota el
+  tiempo con lo más pequeño, y cualquier otro recorrido o consulta suelta, es un
+  fallo que el colector informa junto
+  con las filas que leyó antes, nunca el final de lo que hay que leer: un
+  relleno no anota ese repositorio como recorrido, y la pasada siguiente lo
+  vuelve a leer. Hasta 2.6.3 un recorrido sin página más pequeña que pedir
+  tomaba el tiempo límite por el final de sus datos y lo daba por bueno, lo que
+  en la cuenta del autor detuvo doce recorridos de commits, todos con páginas
+  de cincuenta; preguntados a mano, veinticinco de los mismos commits
+  respondieron en menos de cinco segundos.
 
 ## El presupuesto en el log
 
@@ -146,6 +267,8 @@ normal; una familia saltada en cada pasada es un problema de configuración.
 
 Un [relleno histórico](/ghchronicle/es/how/backfill/) es la intención contraria
 y lo dice. Cuando un cubo se agota espera a que la ventana se reinicie en vez de
-rendirse, porque un relleno que se detiene a medias ha gastado la parte cara del
-presupuesto y conserva solo las familias que terminó: cada una se escribe y se
-marca en cuanto acaba, y el resto hay que volver a lanzarlo.
+rendirse, porque lo que se le pidió es el recorrido entero, y una familia
+saltada por falta de presupuesto sería una familia que hay que volver a
+recorrer. Parado a medias, pierde poco: un punto de control junto al fichero de
+estado guarda su sitio, repositorio a repositorio, y [el mismo comando sigue
+desde ahí](/ghchronicle/es/how/backfill/#pararlo-y-retomarlo).

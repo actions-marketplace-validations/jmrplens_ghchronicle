@@ -1,6 +1,6 @@
 ---
 title: Backfill
-description: One deliberate walk to the end of every surface, how far back it goes, and the three things no backfill can reach.
+description: One deliberate walk to the end of every surface, how far back it goes, the three things no backfill can reach, and two more GitHub has announced.
 searchTitle: Backfilling GitHub history
 compactTables:
   - Value
@@ -23,7 +23,7 @@ the tool treats them as such.
 | --------------------------- | --------------------------------- | -------------------------------------------------- |
 | Pages per collector         | the collector's own small default | until the API runs out, or the bound is reached    |
 | When the reserve is reached | skip the family and warn          | wait for the window to reset, then carry on        |
-| Which families run          | those whose interval has elapsed  | every enabled family, whatever the state file says |
+| Which families run          | those whose interval has elapsed, the slow ones [taking turns](/ghchronicle/configuration/cadences/#the-slow-families-take-turns) in the service | every enabled family, whatever the state file says |
 | When it is stopped          | nothing to keep; the next tick sweeps | a checkpoint keeps its place, and the same command carries on |
 | How often                   | on a schedule, forever            | deliberately, usually once                         |
 
@@ -118,7 +118,9 @@ ghchronicle -config config.yaml -backfill-status
 
 It reads the checkpoint and prints it: when the walk began, how long ago it
 last recorded anything, how many families are complete out of how many, the
-family it was inside and how far into it, and the command that carries it on.
+family it was inside and how far into it, and the command that carries it on,
+with the `-backfill-since` and the `-families` it was started with. A
+migration's refill in progress is printed after it, with what it writes where.
 It asks GitHub nothing and writes nothing, so it is safe to run while a walk is
 going, and it needs no token: the credential is there because a sweep asks
 GitHub, and this asks nobody. When there is no walk in progress it says so and
@@ -185,6 +187,36 @@ days that takes, pausing at every rate limit reset along the way.
 ghchronicle -config config.yaml -backfill -backfill-since 2y
 ```
 
+## Some families only
+
+```sh
+ghchronicle -config config.yaml -backfill -families discussions,outbound
+```
+
+walks the families named and no other, into every configured store. It is what
+a store that lost one family's history wants: dropped by hand, or sent through
+a Telegraf whose store was cleared, without walking every other family it
+still holds. The names are the families `-groups` prints. One that is not a
+family, and the flag without `-backfill`, are refused with 2, as a command line
+that does not parse; a family the configuration switches off is refused with 1
+before anything is asked, of GitHub or of the stores, the start's migration
+check included, since the walk would read none of it and end complete.
+
+Its checkpoint is the backfill's, and records the families it was asked for, so
+a backfill of other families, or of every family, refuses it and names the
+family that differs, and `-backfill-status` prints the resume line with the
+same `-families` in it.
+
+### The refill of a migration
+
+A migration that cleared a store reads its history back with a backfill of its
+own, the refill: the families that write what was cleared, writing that alone
+into the stores it was cleared from; see [reading the history
+back](/ghchronicle/install/upgrading/#reading-the-history-back). It keeps its
+checkpoint beside the backfill's, named with `-refill.json`, so a backfill in
+progress and a refill neither refuse nor overwrite each other's, and
+`-backfill-status` prints both.
+
 ## Run it once, first
 
 A new install should run a backfill before, or right after, starting the
@@ -204,7 +236,9 @@ tenth. At two years, _Pull requests merged_ read a fifth of what _Pull requests
 merged, ever_ said. Stars and forks were complete, because the first sweep
 walks those to the end anyway, and so were releases, deployments and the
 alerts, because none of those repositories had more than the hundred of each
-that a sweep reads.
+that a sweep reads. Since 2.12.0 the first sweep walks every repository's
+deployments to the end as well, with their statuses, since a sweep reads only
+the newest hundred after it.
 
 ## What it reaches that a sweep does not
 
@@ -220,15 +254,49 @@ that a sweep reads.
 - The archived repositories, in full, whatever `include_archived` says. Their
   history is the account's history and it never moves again, which is exactly
   why a sweep leaves them out and why one walk of them is enough. Forks stay
-  as configured. A sweep still writes the one row each archived repository
-  has, the date it was archived: the listing it already pays for says which,
-  and one query per `totals` sweep says when.
+  as configured. What does still move on an archived repository, its stars,
+  forks and watchers, a sweep reads without a backfill: the listing it already
+  pays for says which repositories are archived, and every `totals` sweep asks
+  about all of them, one query per twenty five, for two rows each. One is
+  `gh_repo_archived`, dated when the repository was archived. The other is its
+  `gh_repo_total`, stamped at the sweep like a collected repository's, and
+  that is the row the account's star and fork totals are read from.
 - Every pull request and issue, in pages of fifty, where a sweep reads what
-  changed since the sweep before and one whole page a day.
+  changed since the sweep before, and once a day every open item and what
+  moved since the day before.
+- Every pull request and issue the account opened in other people's
+  repositories that has since been merged or closed, in pages of a hundred
+  ordered by when each one last moved, where a sweep reads each of the three
+  closed states back to a cadence before the sweep before. That is enough for
+  a sweep because a merge or a close moves the item to the top, however long
+  ago it was opened, and it is one page unless more than a hundred items
+  moved in that time; a sweep that read one page and no more lost the item
+  that a hundred later updates, a bot locking old threads or a relabel, had
+  pushed onto the second. The ones still open are bounded by neither a page nor a date:
+  every sweep reads them all, since each one gets a row for every day it stays
+  open. In 2.5.1 and earlier each of the five searches read its newest
+  hundred and stopped, on a sweep and on a backfill alike.
+
+  GitHub serves a thousand results of any search and no more, so an account
+  past a thousand in one of those states keeps the thousand that moved most
+  recently. That is said in the log, once per count, rather than left to show
+  as two panels that disagree:
+
+  ```text
+  level=WARN msg="outbound search read fewer items than it counts, GitHub serves a thousand at most" kind=pull_request state=merged count=2860 read=1000
+  ```
+
 - Every page of artifacts, of repository activity and of code scanning
   analyses, where a sweep reads five, two and one.
 - Every release, deployment and discussion, and every Dependabot and code
   scanning alert, where a sweep reads the newest page of each list.
+- Every issue and discussion comment the account left anywhere, and every
+  answer of its own that was accepted, where a sweep reads the newest hundred
+  comments of each kind and the newest five hundred accepted answers.
+- Every star the account gave, where a sweep reads the newest five hundred.
+- The co-authored pull requests behind Pair Extraordinaire's progress, walked
+  over the account's whole life, where a pass adds the days since the last one
+  and walks the whole history once a week.
 - Every page of every stargazer list, where a sweep reads the newest hundred
   stars of a repository whose list it has walked whole once. Up to 2.5.0 a
   first walk that failed was recorded as done, and a backfill read a recorded
@@ -237,10 +305,26 @@ that a sweep reads.
 - The whole inbox, read threads included, where a sweep reads the unread
   threads that moved and, once a day, twenty pages of fifty with the read ones.
 - Every month of billing GitHub still answers, until three empty months in a
-  row, where a sweep reads two.
+  row or the month GitHub refuses as older than it keeps, where a sweep reads
+  two; with it the per-model AI credits and premium requests of every day the
+  bill charged them on, where a sweep asks only about the days of those two
+  months. From 2027-01-01 GitHub serves the bill for the past 24 months only,
+  so a billing backfill run before then is what keeps anything older for good.
+  Premium requests ended on 2026-05-31 and no sweep reads them, so only a
+  backfill fills `gh_premium_request_usage`, and GitHub keeps two years of it:
+  one run before about November 2027 keeps the oldest of that history.
 - The newest hundred webhook deliveries per hook, where a sweep reads thirty.
 - At most 500 failed job logs per repository, none older than ninety days,
-  once `joblogs` has a cadence; a sweep reads at most ten.
+  once `joblogs` has a cadence; a sweep reads the newest fifty of its window,
+  and no later sweep reads the rest; a line in the log says where it stopped.
+
+Two things a sweep remembers, a backfill leaves alone. A 403 or 404 that a
+sweep [remembers for a day](/ghchronicle/api/#a-refusal-is-remembered-too) is
+asked again, since a backfill consults no such memory. And it reads the [cache
+file](/ghchronicle/configuration/#the-cache-beside-it) beside the state file
+but writes nothing to it: the pages it walks are ones no sweep asks for, and
+kept there they would push out the sweeps' own, so a service started after it
+would start colder than it stopped.
 
 ## What it does not switch on
 
@@ -269,13 +353,27 @@ Both were found by running it, not by reading documentation.
 **Dependabot refuses page numbers.** It answers an error to `page=` outright
 and pages by cursor instead, so the alert walk is written against cursors.
 
-**The GraphQL gateway gives up on a hundred pull requests.** Asking for a
-hundred pull requests with their reviews in one query answers an **HTML 502**
-after about ten seconds. The pull request walk halves its page size and retries
-on the same cursor, silently: the collectors carry no logger, so a backfill of a
-busy repository shows this only as a slower family, never as a line.
+**The GraphQL gateway gives up on a hundred pull requests, and on fifty
+commits.** Asking for a hundred pull requests with their reviews in one query
+answers an **HTML 502** after about ten seconds, and so does asking for fifty
+commits of a busy repository with the checks each one carries: twelve pages of
+the author's own commit walks met it, in six repositories. Both walks halve
+their page size and retry on the same cursor, silently: neither collector
+carries a logger, so a backfill of a busy repository shows this only as a
+slower family, never as a line. The page is halved while it is larger than
+ten, so fifty is asked again at twenty-five, twelve and six. A page the gateway
+still gives up on at that smallest size, and a timeout in any walk with no
+smaller page to ask, is a failure: the rows read before it are written, the
+`collector failed` line says the query is too large for one request, and the
+repository is not recorded in the checkpoint, so a resume walks it again. Up
+to 2.6.3 the commit walk took the timeout for the end of the history and
+recorded the repository as walked. Only that answer is halved for: a `503`, or
+a `502` that comes back sooner than ten seconds, is not a query the gateway ran
+out of time on, and [the client asks it once
+more](/ghchronicle/api/#an-answer-github-could-not-finish-is-asked-once-more)
+at the same size.
 
-<Aside type="caution" title="Three things cannot be backfilled at any price">
+<Aside type="caution" title="Three things cannot be backfilled at any price, and two soon will not be">
 No amount of waiting changes these, and they are the reason the project exists
 at all.
 
@@ -291,6 +389,16 @@ at all.
   default, at most ninety on a public repository and up to four hundred on a
   private one, so a backfill after that date reaches only as far back as
   that setting.
+- **A Dependabot alert closed two or more years ago is to be archived**, out of
+  the list and the API, which GitHub announced from 25 September 2026. It is
+  not seen yet: on 2026-12-14 an alert fixed in November 2022 was still listed
+  and read here, so a backfill run now still reads it. Open alerts and those
+  closed within two years stay; an administrator can download the archive as a
+  CSV, which ghchronicle does not read. GitHub has announced the same policy
+  for the other alert types, each with sixty days' notice.
+- **The billing usage report serves the past 24 months** from 1 January 2027,
+  as the AI credit report already does. A backfill of `billing` run before then
+  keeps any older month GitHub still answers.
 
 </Aside>
 

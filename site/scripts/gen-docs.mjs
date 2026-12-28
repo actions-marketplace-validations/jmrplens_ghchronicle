@@ -21,7 +21,7 @@
  * What this adds on top of the twin, and why:
  *
  *   - Several pages per file. docs/sinks.md is the ten pages under /sinks/,
- *     docs/running.md the four under /install/. The names are the ones the
+ *     docs/running.md the pages under /install/. The names are the ones the
  *     repository already links to, from CLAUDE.md and from the README, so the
  *     mapping is a manifest here rather than one file per page.
  *   - Links into the site become absolute. A page writes /ghchronicle/sinks/
@@ -76,10 +76,10 @@ process.env.BASE_URL = fromConfig(
 const { reduceBody } = await import("../src/lib/page-markdown.mjs");
 const { BASE, routeOf } = await import("../src/lib/site.mjs");
 
-// The origin these files advertise, which is the canonical domain rather than
-// the one the pages are served from; astro.config.mjs says why beside the
-// declaration. `site.mjs` keeps building the served URLs for the site itself,
-// so only the links that leave the site are rewritten here.
+// The URL these files advertise, the publicDocs declaration in
+// astro.config.mjs, which says what it is. It states the same address as
+// `site` today; `site.mjs` keeps building the served URLs for the site itself
+// from `site`, and only the links that leave the site are rewritten here.
 const PUBLIC = fromConfig(
 	/const publicDocs\s*=\s*"([^"]+)"/,
 	"public docs URL",
@@ -126,6 +126,7 @@ const MANIFEST = [
 			"install/systemd",
 			"install/docker",
 			"install/actions",
+			"install/upgrading",
 		],
 	},
 	{

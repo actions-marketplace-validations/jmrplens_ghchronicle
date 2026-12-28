@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jmrplens/ghchronicle/v2/internal/config"
 )
 
 // The guided setup, driven from both ends: the answers go in as a string and
@@ -33,6 +35,7 @@ func githubStub(t *testing.T, login string, status int) string {
 // converse runs the setup with a scripted set of answers.
 func converse(t *testing.T, answers, path, base string) (string, error) {
 	t.Helper()
+	onItsOwnMachine(t)
 	var said strings.Builder
 	ask := newAsker(strings.NewReader(answers), &said)
 	err := runSetup(t.Context(), ask, path, base, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC))
@@ -43,12 +46,17 @@ func converse(t *testing.T, answers, path, base string) (string, error) {
 // the questions and what comes out is a file the parser takes, not a draft.
 func TestTheGuidedSetupWritesAConfigurationThatLoads(t *testing.T) {
 	base := githubStub(t, "octocat", http.StatusOK)
-	path := filepath.Join(t.TempDir(), "config.yaml")
+	// A space in the path, which the command it says to try carries quoted.
+	path := filepath.Join(t.TempDir(), "my setup", "config.yaml")
 	// token, account (default), sink, address, database, token, dashboard? no,
 	// service? no.
 	said, err := converse(t, "ghp_atoken\n\n1\nhttp://influx:8181\ngithub\nitstoken\nn\nn\n", path, base)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, said)
+	}
+	if try := " -config " + config.QuotePath(path) + " -env-file " +
+		config.QuotePath(credentialsPath(path)) + " -once"; !strings.Contains(said, try) {
+		t.Errorf("the command it says to try is not %q:\n%s", try, said)
 	}
 	written, err := os.ReadFile(path)
 	if err != nil {
@@ -175,6 +183,15 @@ func TestTheConfigurationNamesCredentialsRatherThanCarryingThem(t *testing.T) {
 			t.Errorf("%s configuration does not read the token from the environment:\n%s",
 				answers.Sink, written)
 		}
+		// The header is the rule a reader keeps editing the file by, so it
+		// names the keys expansion reaches rather than every value: a ${VAR}
+		// in a bucket or a Loki tenant reaches the collector as those
+		// characters.
+		if strings.Contains(written, "Every ${VAR}") ||
+			!strings.Contains(written, "# A ${VAR} in a credential, an address or a file path") {
+			t.Errorf("%s configuration's header does not say which keys are expanded:\n%s",
+				answers.Sink, written)
+		}
 	}
 }
 
@@ -209,14 +226,13 @@ func TestItWillNotReplaceAServiceThatIsAlreadyThere(t *testing.T) {
 	dir := t.TempDir()
 	existing := filepath.Join(dir, "ghchronicle.service")
 	const mine = "[Service]\nExecStart=/usr/local/bin/ghchronicle -config /etc/ghchronicle/config.yaml\n"
-	if err := os.WriteFile(existing, []byte(mine), serviceMode); err != nil {
+	if err := os.WriteFile(existing, []byte(mine), serviceMode); err != nil { //nolint:gosec // the mode -setup writes a service file with, which this test reproduces
 		t.Fatal(err)
 	}
 	var said strings.Builder
 	// The answer to "replace it?" is the default, which is no.
 	ask := newAsker(strings.NewReader("\n"), &said)
-	if err := writeServiceAt(ask, setupAnswers{Token: "t"},
-		filepath.Join(dir, "config.yaml"), existing); err != nil {
+	if err := writeServiceAt(ask, filepath.Join(dir, "config.yaml"), existing); err != nil {
 		t.Fatal(err)
 	}
 	kept, _ := os.ReadFile(existing)
@@ -343,14 +359,17 @@ func TestAQuestionWithNoDefaultIsAskedAgain(t *testing.T) {
 // read by the init system and names nothing secret; the file beside it holds
 // every credential and is readable by nobody else.
 func TestTheServiceFileAndItsCredentialsLandWithTheRightPermissions(t *testing.T) {
-	t.Parallel()
+	onItsOwnMachine(t)
 	dir := t.TempDir()
 	unit := filepath.Join(dir, "ghchronicle.service")
 	var said strings.Builder
 	ask := newAsker(strings.NewReader(""), &said)
-	err := writeServiceAt(ask, setupAnswers{Token: "ghp_token", Sink: "influxdb", SinkKey: "influxsecret"},
-		filepath.Join(dir, "config.yaml"), unit)
-	if err != nil {
+	answers := setupAnswers{Token: "ghp_token", Sink: "influxdb", SinkKey: "influxsecret"}
+	configPath := filepath.Join(dir, "config.yaml")
+	if err := writeCredentials(ask, answers, configPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeServiceAt(ask, configPath, unit); err != nil {
 		t.Fatal(err)
 	}
 	// Only where a mode means something. Windows keeps no POSIX permissions
@@ -359,7 +378,7 @@ func TestTheServiceFileAndItsCredentialsLandWithTheRightPermissions(t *testing.T
 	// below, rather than a mode that was never applied.
 	if runtime.GOOS != "windows" {
 		for path, want := range map[string]os.FileMode{
-			unit:                                  serviceMode,
+			unit:                                  thisHost().serviceMode(),
 			filepath.Join(dir, "ghchronicle.env"): 0o600,
 		} {
 			info, statErr := os.Stat(path)

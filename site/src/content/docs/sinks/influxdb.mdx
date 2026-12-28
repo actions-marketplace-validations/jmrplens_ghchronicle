@@ -50,15 +50,52 @@ first; the other four query sets are translations of it.
 
 ## Rewriting is free in rows and not in files
 
-InfluxDB 3 Core writes one Parquet file per partition per write request and
-never compacts them, and it refuses any query that would open more than its
-file limit. So the row that overwrites harmlessly still costs a file, and a
-sweep that offers the same history every six hours buys "Query would scan
-10000 Parquet files, exceeding the file limit" a few weeks later.
+InfluxDB 3 Core never compacts, and it refuses any query that would open more
+Parquet files than its `--query-file-limit`, 432 by default. It files a table
+by ten minute partition and leaves one more file in a partition for each
+snapshot that rewrites it, whether the rows changed or not: measured on 3.12.3
+on 2026-12-09, three writes inside one snapshot left one file, and an
+identical rewrite of every row added a file to every partition, as a changed
+one did. So a table written in time order holds one file per partition with
+rows and grows by its rewrites, not by its rows, and the row that overwrites
+harmlessly still costs a file: a sweep that offers the same history every six
+hours buys "Query would scan 10000 Parquet files, exceeding the file limit" a
+few weeks later.
 
 That is why the write ledger exists, why `dedupe` is on by default here, and
 why turning it off is a decision rather than a tidy-up:
 [only what changed is written](/ghchronicle/sinks/#only-what-changed-is-written).
+A `-once` keeps it as the service does from 2.11.0 on. Up to 2.10.0 it kept
+none, and an hourly `-once` added about 366 files a run to
+`gh_contribution_day`, the calendar's trailing year, 147 to
+`gh_dependabot_alert_item` and 67 to `gh_code_scanning_alert_item`, past 40,000
+in about four and a half, eleven and twenty-five days. With the ledger the
+table that grows fastest is `gh_contribution_year`, whose row of the year in
+progress is rewritten when the account family runs and it changed, at most once
+an hour: at that ceiling of 24 a day it reaches 40,000 files in 4.6 years.
+
+What Core needs even so is a higher limit. A panel opens every file of the
+range it reads, and Core counts the limit per table scan, not per query.
+Measured with production's rows loaded into 3.12.3: the panels that read a
+table's whole history opened 2 to 249 files each and answered in 0.37 s at
+most, the calendar 365, and the six commit panels 4,258 at their ninety days,
+which the default of 432 refuses already; the calendar's row of today, written
+again at most once an hour, passes it in about three days after a store starts.
+
+How far to raise it depends on how the store was written. Written in time
+order, as the service and a scheduled `-once` write from the start, the largest
+single scan was 9,356 files, the jobs table under Commits behind a red branch:
+start Core with `--query-file-limit 10000`, or `INFLUXDB3_QUERY_FILE_LIMIT=10000`.
+A store a [backfill](/ghchronicle/how/backfill/) filled can hold more, since a
+checkpointed walk writes a repository at a time, and a partition written once
+for each repository holds a file for each. The commit panels opened 4,270 files
+at ninety days on a store loaded that way, against 4,258; the jobs table was not
+loaded that way, and production's ninety days of jobs span 21,222 pairs of
+partition and repository against 9,444 partitions, which is the most it can
+hold. Give such a store `--query-file-limit 25000`. InfluxDB 3 Enterprise
+compacts on its own and is not bound the same way. See also [the query file
+limit](/ghchronicle/install/upgrading/#influxdb-3-cores-query-file-limit)
+during a migration.
 
 ## `exclude`
 
@@ -68,7 +105,9 @@ into a metrics database is a lot of storage for something nobody will query as
 a number.
 
 An excluded measurement is still collected and still offered to this sink, so
-the sweep log says what the database took rather than what it was handed:
+the sweep log says what the database took rather than what it was handed. The
+write ledger does not remember it either, so it is counted as filtered on every
+pass and never as unchanged:
 
 ```text
 level=INFO msg=written sink=influxdb family=joblogs points=0 unchanged=0 filtered=440
@@ -91,7 +130,11 @@ between the two, the table has to be dropped rather than repaired:
 DELETE /api/v3/configure/table
 ```
 
-This is the usual cause of `influx write: 400`.
+This is the usual cause of `influx write: 400`. The delete does not destroy the
+table at once: InfluxDB renames it `<name>-<instant>`, keeps it queryable and
+purges it 72 hours later by default, or never before 3.2 (see
+[below](#before-32-the-copy-stays)), and the name takes new writes straight
+away. For the changes the binary knows of, `-migrate -yes` sends it: see below.
 
 </Aside>
 
@@ -117,13 +160,230 @@ point it at the database the sink writes to. The dashboard file declares
 `DS_INFLUXDB` as an input, so importing asks you to choose your own datasource
 rather than carrying somebody else's uid.
 
+Every panel of the dashboard answers on InfluxDB 3 Core or Enterprise 3.4.0 and
+later. The run panels that tell a run that ran no job read the runs through a
+union by name, which 3.0.3 to 3.3.0 refuse ("UNION ALL BY NAME not
+implemented"); measured on 2026-12-09, and the [panels
+page](/ghchronicle/dashboards/panels/) says which. The sink itself, and what a
+migration does, work from 3.0.0, as the section below says.
+
+A panel over a table the database does not have is refused whole, and a table
+exists in InfluxDB 3 once a row of it is written. So every start of the
+service, a `-once` or a backfill creates each table the database lacks through
+`/api/v3/configure/table`, with its tags and its fields typed as its rows will
+be, and a panel over a measurement nothing has written yet, one a new release
+adds or one of a family the configuration leaves off, answers nothing until
+rows come. After the upgrade to 2.12.0 those panels were red until each
+family first ran, up to three hours in production. A table that exists is
+never touched, `-migrate -yes` creates none, a token that may not create
+tables leaves a warning in the log, and InfluxDB 2, which has no such API, is
+asked nothing more. A measurement this sink excludes is not created either,
+since no row of it ever comes, so a panel over one stays refused; no panel
+reads `gh_job_log`, the one excluded by default.
+
 ```sql
 SELECT time, "count" FROM gh_traffic WHERE kind = 'views' AND repo = 'ghchronicle'
 ```
 
+## What a migration does here
+
+When a release changes what a measurement's rows are keyed by,
+[`-migrate`](/ghchronicle/install/upgrading/#migrations) asks InfluxDB 3's
+catalog whether the old tag is a tag column of the live table, and applying the
+change deletes that one table:
+
+```http
+DELETE /api/v3/configure/table?db=<bucket>&table=<measurement>
+```
+
+That delete is InfluxDB's own way of setting a table aside. **Measured against
+InfluxDB 3 Core 3.0.0 to 3.11.5**: the table is renamed `<measurement>-<instant>`,
+the instant in UTC, for example `gh_discussion_comment-20261001T091004`, stays
+listed and answers queries under that name, and the next write under the old
+name creates the table afresh, in the new shape, even where a column changes
+from a tag to a field. The binary reads the name back from the catalog, prints
+it, and keeps it in the state file, with when the server has scheduled its
+hard deletion, read from the system table of its `_internal` database. That is
+72 hours after the delete (measured on 3.2.1 to 3.11.5), and the server keeps
+the name in its catalog for its `--delete-grace-period` after that, 24 hours by
+default; where the time cannot be read, 3.2.0 among them, 72 hours is assumed,
+which is what 3.2.0 schedules too. A server before 3.2 never purges it: see
+[below](#before-32-the-copy-stays). ghchronicle leaves the copy to the server,
+and forgets it once the server's time for it has come. It never asks for it to
+go sooner: `hard_delete_at` is never sent, since measured on 3.11.5 `now` had
+not removed the rows eleven minutes later, and it takes the days to undo the
+change away; and from 3.10.0 on, a delete of the renamed table is answered with
+a 409, with or without it (measured on 3.10.0 to 3.11.5). Until then the copy's
+rows can be read with SQL and written back through the sink.
+
+InfluxDB 3 Core refuses a query that would open more Parquet files than its
+`--query-file-limit`, 432 by default, which a table written every ten minutes
+passes in days. The check reads the catalog, which opens none, and counts the
+rows only of a table that holds the old tag; a count Core refuses leaves the
+refill with no bound, and a refused read of whose rows the table holds leaves
+the change needing your word, the refusal quoted in the plan. See [the query
+file limit](/ghchronicle/install/upgrading/#influxdb-3-cores-query-file-limit).
+
+The token has to be allowed to delete a table. A refused delete leaves the
+change pending, and the error names the same request to send by hand.
+
+InfluxDB 2 has no rename. Applying the change there deletes every row of the
+measurement in the bucket, over every instant it can hold, through
+`POST /api/v2/delete` with the predicate `_measurement="<measurement>"`, and
+that is final. **Measured against InfluxDB 2.7.12**: it took that measurement
+and left `gh_discussion_comment_x`, the other measurements of the bucket and
+the same measurement in another bucket as they were. So a start never applies
+it on its own; `-migrate -yes` does.
+
+`-uninstall data` leaves out the tables InfluxDB 3 has already deleted, and
+says of each whether the server purges it or it stays: on a server before 3.2
+every one stays, and on a later one each that a release before 3.2 deleted,
+asked of the server's system table, with the request that removes it where the
+release takes one (see [below](#before-32-the-copy-stays)). The rest are the
+server's to purge, and only a release from 3.10 on is said to refuse to be
+asked for that sooner. 3.2.0's system table cannot say which, and there the
+note says so.
+
+**What GitHub no longer serves is carried over from the copy** for a change
+whose old tags are said as fields in the new shape, which 2.9.0's Dependabot
+alerts are. Once the refill ends, the copy and the table are compared item by
+item, the copy is asked, by the name InfluxDB gave it, for the rows of the items
+the table lacks, each value typed by its catalog so that an integer stays an
+integer, and the sink writes them in the new shape: in the containerised suite,
+an alert the refill did not write came back with its severity, relationship and
+scope as fields. A carry that fails leaves the refill owed, and the next start
+tries again; InfluxDB purges the copy on its own schedule whatever is owed, 72
+hours later by default, so a carry still failing then loses those rows.
+
+**The move of 2.10.0 is spooled.** A run or a job keyed at its second is moved
+to an instant of its own (see [To 2.10.0](/ghchronicle/install/upgrading/#to-2100))
+by `-migrate -yes` alone, never by a start. InfluxDB 3 cannot change a row's
+time in place, so the move counts the table's rows by day a month at a time,
+newest first, from the oldest row the server names to the newest whatever its
+date, and reads each day on its own, each value typed by its catalog, into a
+gzipped line protocol file beside the state file,
+`<state>-move-<measurement>.lp.gz`, written and synced before anything is
+deleted. A day of production's jobs is at most 9,739 rows, 5.5 MB of JSON
+answered in 0.08 s. Measured against production's InfluxDB 3 Enterprise 3.12.3
+on 2026-12-08, spooling without deleting, the 78,195 runs took 6.1 s and 5.0 MB
+and the 526,058 jobs 28.6 s and 21.0 MB, so the disk the state file is on,
+`ghchronicle-state.json` in the working directory when `state_file` is not set,
+needs room for both. Writing them back took 106 s for the jobs and 16 s for the runs. A day that answers fewer rows than the server counted in
+it, or a table whose oldest row the server will not name, which Core refuses
+past its query file limit, stops the move before anything is deleted, so such
+a store keeps receiving runs and jobs at their second. A run 2.10.0 already
+wrote at its own instant keeps its values over the row moved onto it, as in the
+other stores. Then the move deletes the table, which InfluxDB keeps aside like
+any other, 72 hours by default; writes the file back through the write API;
+and counts each day's rows again, removing the file once every day holds at
+least as many as it spooled: what the file held is then in the table, and the
+server's copy of the table as it was is the one kept. A record beside the file,
+`.json`, says how far it got, so a move cut short after the delete was sent
+writes the file back first at the next `-migrate -yes`, whatever the table
+holds by then, and never writes over it. A start does not resume it: until
+that `-migrate -yes`, the table holds what was written back and what the
+service wrote since, at each item's own instant, and the start warns that the
+move is pending and names the file. Before anything is read, the move asks a
+month at a time whether any row is on the second, one `LIMIT 1` query each,
+which answered in 15 to 50 ms in production. InfluxDB 2 is not asked and not
+moved: a delete there is final, so the plan carries it as a note and the bucket
+keeps receiving runs and jobs at their second.
+
+**A prune goes through the same kind of file.** Rows a release no longer
+writes, each only where the store holds the row that replaces it, are removed
+by `-migrate -yes` alone, never by a start. They are named by their whole
+identity, read from the store first, and the days they are dated in are read
+again: a table that holds none of them is never touched. Otherwise every other
+row is written to `<state>-rewrite-<measurement>.lp.gz` beside the state file,
+the table is set aside, the file is written back and checked day by day as a
+move's is, and the rows named are asked for again, none of which may be there.
+Every reason one `-migrate -yes` has to remove rows of a measurement goes into
+one pass, so a table is set aside once. The file's record names what it
+applies and the rows it removes, so a rewrite cut short, a prune's or a
+rename's, is written back first by the next `-migrate -yes`, whether or not
+anything pending still names its table, which asks for those rows again: none there, and it is
+recorded as exactly what it applied; still there, because the run was cut short
+before the table was set aside, and nothing is recorded. What is pending by
+then is read again, from the whole table, at the run after. A move and a prune of one table never run
+while the other's file waits to be written back. A tag the table still holds
+that this release does not write could make one identity name two rows, and
+refuses the prune before anything changes. **Measured against production's
+InfluxDB 3 Enterprise 3.12.3 on 2026-12-08**, reading only: the runs to compare,
+90 of them in 135 rows, were read a month at a time in 0.6 s (0.42 to 0.48 s on
+2026-12-09, the figure the upgrading page gives), the rows a rename
+left under both names in 0.1 to 0.6 s a table, and the 499, 159 and 294 such
+rows of `gh_artifact`, `gh_workflow_run` and `gh_commit` were each named again
+over the 3, 7 and 8 days they are dated in. InfluxDB 3 Enterprise's own row
+deletes are not used: they are applied a day later, keep no copy, and Core has
+none. InfluxDB 2 is not pruned, and the plan says so.
+
+**A renamed repository's doubles go the same way.** The rows of an old name
+whose instant and every other tag the new name also holds are removed by
+`-migrate -yes` alone, after GitHub says the old name still leads to the same
+repository, through the same file and in the same pass as any prune of the
+table: [what a renamed repository leaves](/ghchronicle/install/upgrading/#what-a-renamed-repository-leaves).
+
+**A reshape is spooled to a file of its own.** When a release makes tags
+fields (see [what a reshape does in each
+store](/ghchronicle/install/upgrading/#what-a-reshape-does-in-each-store)),
+`-migrate -yes` alone, never a start, reads the table a day at a time as a move
+does, holds each day to the rows the server counts in it, keeps each row once
+per identity it has, folds the rows of each new identity into one, and writes
+them in the new shape to `<state>-reshape-<measurement>.lp.gz` beside the state
+file. It then sets the table aside, writes the file back newest first, holds
+each day to the lines the file holds, and asks the catalog again: no column of
+an old tag may be left. The file's state says it is a reshape's, so a run cut
+short is finished by the next `-migrate -yes` as a reshape, never as a move or
+a prune, and each of the three waits while another's file waits for the same
+table. Until the table is reshaped the sink is handed each old tag back from
+its field, so the table takes the rows in the shape it holds. InfluxDB 2 keeps
+the old shape for good, and the plan says so: there a login of another account
+is still a tag, and an account renamed still writes a second series of every
+row read again, which the logins made fields in 2.12.0 to end everywhere else.
+
+### Before 3.2 the copy stays
+
+**Measured against InfluxDB 3 Core 3.0.0, 3.0.3 and 3.1.0**, none of which has
+a hard deletion: no deleter runs, `hard_delete_at` is taken and ignored,
+`_internal` has no `system.tables`, and a delete of the renamed table answers
+200 and renames it once more, `<measurement>-<instant>-<instant>`. The copy
+stays, and answers queries, for as long as the server runs one of those
+releases. 3.2.0 is the first release with a deleter: 3.2.0 and 3.3.0 were
+measured scheduling a hard deletion and carrying it out as 3.4.0 and later do.
+
+The binary reads the release from `/ping`, and on a server before 3.2 says so
+where it matters: the plan says `set aside for good` before anything is
+applied, applying says it with the copy's name, and `-migrate` lists each copy
+such a server keeps as `kept aside ... for good`, asked of the server itself,
+so the list holds a copy the state file has forgotten, or a new state file
+never knew. `-uninstall data` says the same of every table it deletes there.
+Each ends in the request that removes the copy once the server runs a release
+that takes it:
+
+```sh
+curl -X DELETE '<url>/api/v3/configure/table?db=<bucket>&table=<copy>&hard_delete_at=now' \
+  -H 'Authorization: Bearer <token>'
+```
+
+A copy made before 3.2 keeps no hard deletion time through an upgrade:
+measured with copies 3.0.3 and 3.1.0 made, opened by 3.2.0, 3.4.0, 3.9.13 and
+3.11.5. So it stays after the upgrade too, until it is told to go. 3.2.0, 3.4.0
+and 3.9.13 took the request for such a copy and dropped it from their catalog
+once their delete grace period had passed, 3.2.0 after renaming it once more;
+3.10.0 to 3.11.5 answer it with a 409. So the request is sent while the server
+runs a release from 3.2 to 3.9, on the way up. From 3.2.1 on, `-migrate` lists
+the copies the system table shows with no hard deletion time, which is how
+such a copy looks there, and `-uninstall data` says each stays, with that
+request where the release takes it (measured on 3.4.0 with a copy 3.1.0 made).
+3.2.0's system table has no such column, and answers the question with a 500,
+so on 3.2.0 `-migrate` lists none and `-uninstall data` says it cannot tell.
+Measured as well: 3.11.5, started on the data directory of a 3.0.3, began with
+an empty catalog, while 3.4.0 and 3.9.13 read the catalogs 3.0.3 and 3.1.0 had
+left.
+
 ## Where to go next
 
-- [Choosing a store](/ghchronicle/sinks/) compares InfluxDB with the other nine,
+- [Choosing a store](/ghchronicle/sinks/) compares InfluxDB with the others,
   and holds the write ledger every one of them shares.
 - [The dashboards](/ghchronicle/dashboards/) says which of the five is drawn
   against which store, and what a panel a store cannot answer becomes.

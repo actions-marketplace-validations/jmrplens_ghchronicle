@@ -106,6 +106,7 @@ type portRef struct {
 // collide with whatever else the machine is already running.
 var published = []portRef{
 	{"influxdb", 8181},
+	{"influxdb-floor", 8181},
 	{"postgres", 5432},
 	{"elasticsearch", 9200},
 	{"graphite", 2003},
@@ -125,6 +126,9 @@ type Stack struct {
 	InfluxURL      string
 	InfluxDatabase string
 	InfluxToken    string
+	// InfluxFloorURL is the oldest InfluxDB 3 Core the InfluxDB dashboard
+	// answers on, which nothing but influxdb_floor_test.go writes to.
+	InfluxFloorURL string
 
 	PostgresHost     string
 	PostgresPort     string
@@ -268,6 +272,7 @@ func newStack(dir string, addrs map[portRef]string, boot map[string]time.Duratio
 		InfluxURL:      "http://" + addrs[portRef{"influxdb", 8181}],
 		InfluxDatabase: influxDatabase,
 		InfluxToken:    influxToken,
+		InfluxFloorURL: "http://" + addrs[portRef{"influxdb-floor", 8181}],
 
 		PostgresHost:     host,
 		PostgresPort:     port,
@@ -367,12 +372,13 @@ type check struct {
 // ship one binary and no shell, so nothing inside them can run a probe.
 var checks = []check{
 	{"influxdb", portRef{"influxdb", 8181}, httpGet("/health")},
+	{"influxdb-floor", portRef{"influxdb-floor", 8181}, httpGet("/health")},
 	{"postgres", portRef{"postgres", 5432}, dialTCP},
 	{"elasticsearch", portRef{"elasticsearch", 9200}, httpGet("/_cluster/health?wait_for_status=yellow&timeout=1s")},
 	{"graphite-carbon", portRef{"graphite", 2003}, dialTCP},
 	{"graphite-render", portRef{"graphite", 80}, httpGet("/render?target=carbon.agents.*.metricsReceived&format=json")},
 	{"prometheus", portRef{"prometheus", 9090}, httpGet("/-/ready")},
-	{"loki", portRef{"loki", 3100}, httpGet("/ready")},
+	{"loki", portRef{"loki", 3100}, lokiReady},
 	{"otelcol", portRef{"otelcol", 13133}, httpGet("/")},
 	{"otelcol-otlp", portRef{"otelcol", 4318}, dialTCP},
 	{"telegraf", portRef{"telegraf", 8186}, telegrafReady},
@@ -481,6 +487,42 @@ func telegrafReady(ctx context.Context, addr string) error {
 	return nil
 }
 
+// lokiProbeStream is the stream lokiReady writes to. It carries neither the
+// job nor the kind label the sink writes, so no test and no dashboard query
+// selects it.
+const lokiProbeStream = `{"harness":"readiness"}`
+
+// lokiReady asks Loki for what the tests need from it, a write, and not only
+// for /ready. The two part ways: an ingester whose write-ahead log finds its
+// disk past the threshold refuses every push with a 500 "Ingester is shutting
+// down" and still answers /ready with a 200. Gated on /ready alone, that stack
+// passed its start, every Loki test waited out its two minutes for entries
+// that were never taken, and the sweep's own "sink write failed" failed the
+// Elasticsearch suite. Asked here, it is one failure at the start, in Loki's
+// own words.
+func lokiReady(ctx context.Context, addr string) error {
+	if err := httpGet("/ready")(ctx, addr); err != nil {
+		return err
+	}
+	body := fmt.Sprintf(`{"streams":[{"stream":%s,"values":[["%d","the harness asked whether loki takes a write"]]}]}`,
+		lokiProbeStream, time.Now().UnixNano())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/loki/api/v1/push", strings.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := stackClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		said, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+		return fmt.Errorf("POST /loki/api/v1/push: %s: %s", res.Status, strings.TrimSpace(string(said)))
+	}
+	return nil
+}
+
 // dialTCP is the probe for a port that speaks no HTTP.
 func dialTCP(ctx context.Context, addr string) error {
 	var d net.Dialer
@@ -545,9 +587,15 @@ func (s *Stack) Psql(ctx context.Context, statement string) (string, error) {
 // every statement that failed, which would make this suite blind to the one
 // thing it exists to check.
 func (s *Stack) LoadSQL(ctx context.Context, statements io.Reader) (string, error) {
+	return s.LoadSQLInto(ctx, postgresDatabase, statements)
+}
+
+// LoadSQLInto is LoadSQL into another database of the same server, for a
+// test that keeps its tables where the suite's own dashboards never look.
+func (s *Stack) LoadSQLInto(ctx context.Context, database string, statements io.Reader) (string, error) {
 	args := []string{
 		"compose", "-p", project, "-f", composeFile, "exec", "-T", "postgres",
-		"psql", "--username", postgresUser, "--dbname", postgresDatabase,
+		"psql", "--username", postgresUser, "--dbname", database,
 		"--quiet", "--variable", "ON_ERROR_STOP=1", "--file", "-",
 	}
 	cmd := exec.CommandContext(ctx, dockerBin, args...)

@@ -6,9 +6,15 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
+	"github.com/jmrplens/ghchronicle/v2/internal/config"
+	"github.com/jmrplens/ghchronicle/v2/internal/dashboards"
 	"github.com/jmrplens/ghchronicle/v2/internal/httpx"
 )
 
@@ -101,8 +107,9 @@ func (h host) statePath(userConfigDir string) string {
 func setupConfig(a setupAnswers, now time.Time) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Written by `ghchronicle -setup` on %s.\n", now.Format("2006-01-02"))
-	b.WriteString("# Every ${VAR} is read from the environment at start-up, so this file\n")
-	b.WriteString("# carries no credential and can be copied and kept anywhere.\n\n")
+	b.WriteString("# A ${VAR} in a credential, an address or a file path is read from the\n")
+	b.WriteString("# environment at start-up, so this file carries no credential and can be\n")
+	b.WriteString("# copied and kept anywhere. Any other value is read as written.\n\n")
 	b.WriteString("github:\n  token: ${GITHUB_TOKEN}\n\n")
 	fmt.Fprintf(&b, "targets:\n  user: %s\n\n", a.User)
 	b.WriteString("sinks:\n")
@@ -113,7 +120,14 @@ func setupConfig(a setupAnswers, now time.Time) string {
 	case "postgres":
 		b.WriteString("  postgres:\n    dsn: ${DATABASE_URL}\n")
 	case "elasticsearch":
-		fmt.Fprintf(&b, "  elasticsearch:\n    url: %s\n    prefix: ghchronicle-\n", a.SinkURL)
+		// The prefix every panel reads, with no hyphen of its own: the sink
+		// puts one between it and the measurement. Unless the configuration
+		// this replaces wrote elsewhere and was told to go on doing so.
+		prefix := dashboards.ElasticsearchPrefix
+		if a.Prefix != "" {
+			prefix = yamlScalar(a.Prefix)
+		}
+		fmt.Fprintf(&b, "  elasticsearch:\n    url: %s\n    prefix: %s\n", a.SinkURL, prefix)
 		if a.SinkKey != "" {
 			b.WriteString("    api_key: ${ES_API_KEY}\n")
 		}
@@ -131,22 +145,112 @@ func setupConfig(a setupAnswers, now time.Time) string {
 	return b.String()
 }
 
+// yamlScalar is a value read back from a configuration, written so YAML reads
+// it the same again: quoted when a plain scalar would be read as something
+// else.
+func yamlScalar(s string) string {
+	out, err := yaml.Marshal(s)
+	if err != nil {
+		return strconv.Quote(s)
+	}
+	return strings.TrimSuffix(string(out), "\n")
+}
+
 // setupEnvironment is the credentials the configuration refers to, which do not
 // go in it. The guided setup writes them beside it, readable by nobody else.
 func setupEnvironment(a setupAnswers) (string, bool) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "GITHUB_TOKEN=%s\n", a.Token)
+	b.WriteString(envLine("GITHUB_TOKEN", a.Token))
 	if a.Sink == "influxdb" && a.SinkKey != "" {
-		fmt.Fprintf(&b, "INFLUX_TOKEN=%s\n", a.SinkKey)
+		b.WriteString(envLine("INFLUX_TOKEN", a.SinkKey))
 	}
 	if a.Sink == "postgres" {
-		fmt.Fprintf(&b, "DATABASE_URL=%s\n", a.SinkURL)
+		b.WriteString(envLine("DATABASE_URL", a.SinkURL))
 	}
 	if a.Sink == "elasticsearch" && a.SinkKey != "" {
-		fmt.Fprintf(&b, "ES_API_KEY=%s\n", a.SinkKey)
+		b.WriteString(envLine("ES_API_KEY", a.SinkKey))
 	}
 	if a.Dashboard && a.GrafanaToken != "" {
-		fmt.Fprintf(&b, "GRAFANA_TOKEN=%s\n", a.GrafanaToken)
+		b.WriteString(envLine("GRAFANA_TOKEN", a.GrafanaToken))
 	}
 	return b.String(), b.Len() > 0
+}
+
+// envLine is one assignment of the credentials file, which three readers take:
+// systemd as an EnvironmentFile, the binary given -env-file, which reads it as
+// systemd does, and a shell that sources it by hand. A connection string with
+// an & in it is two commands to the last.
+//
+// Double quotes with the four characters a POSIX shell reads inside them
+// escaped, which systemd reads back the same way. Not single quotes: the way a
+// shell writes a single quote between them is one systemd reads as something
+// else. A value with nothing to protect, as a token of GitHub's, InfluxDB's or
+// Grafana's is, stays as it was typed, for whatever else reads the file.
+func envLine(name, value string) string {
+	// zsh, which is what macOS types into, reads an equals sign that starts a
+	// value or follows a colon as the path of the command it names. Anywhere
+	// else it is itself, as at the end of an InfluxDB token.
+	expands := strings.HasPrefix(value, "=") || strings.Contains(value, ":=")
+	if expands || strings.ContainsFunc(value, needsQuoting) {
+		value = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "`", "\\`", `$`, `\$`).Replace(value) + `"`
+	}
+	return name + "=" + value + "\n"
+}
+
+// needsQuoting is whether a character is one a shell or systemd may read as
+// more than itself. Listed the other way around, by what is known to be safe.
+func needsQuoting(r rune) bool {
+	switch {
+	case 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9':
+		return false
+	default:
+		return !strings.ContainsRune("_-./:@%+=,", r)
+	}
+}
+
+// credentialsPath is the file the credentials go in, beside the configuration
+// that names them.
+func credentialsPath(configPath string) string {
+	return filepath.Join(filepath.Dir(configPath), "ghchronicle.env")
+}
+
+// writeCredentials writes the credentials beside the configuration, not inside
+// it, and only the account that runs this can read them.
+//
+// Whether or not a service was asked for: the configuration names them and
+// holds none, so without this file it loads nowhere and what was typed is
+// gone.
+func writeCredentials(ask *asker, answers setupAnswers, configPath string) error {
+	env, hasAny := setupEnvironment(answers)
+	if !hasAny {
+		return nil
+	}
+	path := credentialsPath(configPath)
+	// Replaced rather than written over, because a mode is only asked for when
+	// a file is created, and the line below says who can read this one.
+	if err := replaceFile(path, []byte(env)); err != nil {
+		return err
+	}
+	ask.sayf("Wrote %s, which holds the credentials.", path)
+	// Said only where it is true. Go asks the operating system for a mode
+	// and Windows does not keep one: the file lands readable by everyone
+	// on the machine, and a line claiming otherwise would be worse than
+	// no line, because somebody would believe it.
+	if runtime.GOOS == "windows" {
+		ask.sayf("Windows does not take the permissions this asked for, so restrict it")
+		ask.sayf("yourself: right-click, Properties, Security, and remove everyone else.")
+	} else {
+		ask.sayf("Only you can read it.")
+	}
+	return nil
+}
+
+// tryOnce is the command that runs one sweep with the credentials loaded. The
+// binary reads the file itself, so the line is the same in every shell, and
+// what it holds is that run's and is not left in the shell it was typed into.
+// It used to source the file in a subshell, and in PowerShell, which sources
+// no such file, to parse it with a line of its own.
+func tryOnce(goos, configPath string) string {
+	return exeName() + " -config " + config.QuotePathFor(goos, configPath) +
+		" -env-file " + config.QuotePathFor(goos, credentialsPath(configPath)) + " -once"
 }

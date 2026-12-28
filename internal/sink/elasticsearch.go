@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -131,6 +132,16 @@ func (e *Elasticsearch) indexFor(measurement string) string {
 	return strings.ToLower(e.Prefix + "-" + measurement)
 }
 
+// ElasticsearchDocument is the _id and the document this sink writes a point
+// as, nil for one it writes nothing of: what a migration that writes
+// documents itself has to match.
+func ElasticsearchDocument(p Point) (id string, doc map[string]any) {
+	if doc = esDocument(p); doc == nil {
+		return "", nil
+	}
+	return esID(p), doc
+}
+
 // esID is the identity of a point: the measurement, the tags that are set,
 // and the timestamp. Hashed, because a tag value can be anything and an id
 // cannot be longer than 512 bytes.
@@ -169,7 +180,12 @@ func esDocument(p Point) map[string]any {
 				continue
 			}
 			doc[k] = t.UTC().Format(time.RFC3339Nano)
-		case int, int64, float64, bool:
+		case float64:
+			if math.IsNaN(t) || math.IsInf(t, 0) {
+				continue
+			}
+			doc[k] = esFloat(t)
+		case int, int64, bool:
 			doc[k] = v
 		default:
 			continue
@@ -180,6 +196,23 @@ func esDocument(p Point) map[string]any {
 		return nil
 	}
 	return doc
+}
+
+// esFloat is a float field as Elasticsearch must first see it. The sink sends
+// no mapping, so a field's type is fixed by the first document that carries
+// it, and encoding/json writes float64(10) as 10, which dynamic mapping takes
+// for a long: every later 0.49 is then truncated where it is summed. Measured
+// in the containerised suite on 2026-12-08: a bill whose first line cost 10
+// dollars and whose second cost 0.4865148 summed to 10. Written as 10.0 it is
+// a float from the first document on.
+type esFloat float64
+
+func (f esFloat) MarshalJSON() ([]byte, error) {
+	b := strconv.AppendFloat(nil, float64(f), 'f', -1, 64)
+	if !bytes.ContainsAny(b, ".eE") {
+		b = append(b, '.', '0')
+	}
+	return b, nil
 }
 
 // The part of a bulk response that says what went wrong, per item.

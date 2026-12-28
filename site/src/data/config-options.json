@@ -592,6 +592,7 @@
         "achievements",
         "actions",
         "activity",
+        "advisories",
         "analyses",
         "artifacts",
         "billing",
@@ -609,12 +610,14 @@
         "joblogs",
         "keys",
         "notifs",
+        "orgs",
         "outbound",
         "planning",
         "policyfiles",
         "profile",
         "ratelimit",
         "repo",
+        "reported",
         "rulesets",
         "security",
         "settings",
@@ -712,6 +715,36 @@
       "example": "2y"
     },
     {
+      "key": "backfill.jobs",
+      "kind": "bool",
+      "group": "run",
+      "default": "true",
+      "example": "true"
+    },
+    {
+      "key": "advisories",
+      "kind": "block",
+      "group": "run"
+    },
+    {
+      "key": "advisories.unpublished_details",
+      "kind": "bool",
+      "group": "run",
+      "default": "false",
+      "example": "false"
+    },
+    {
+      "key": "migrate",
+      "kind": "string",
+      "group": "run",
+      "default": "auto",
+      "example": "auto",
+      "choices": [
+        "auto",
+        "warn"
+      ]
+    },
+    {
       "key": "grafana",
       "kind": "block",
       "group": "run"
@@ -800,6 +833,7 @@
         "billing",
         "history",
         "keys",
+        "orgs",
         "outbound",
         "profile",
         "totals"
@@ -855,9 +889,11 @@
     },
     {
       "name": "security",
-      "description": "Dependabot alerts and code scanning",
+      "description": "Dependabot, code scanning and secret scanning alerts",
       "families": [
+        "advisories",
         "analyses",
+        "reported",
         "security"
       ]
     },
@@ -878,12 +914,12 @@
     {
       "name": "account",
       "group": "account",
-      "every": "12h"
+      "every": "1h"
     },
     {
       "name": "achievements",
       "group": "account",
-      "every": "24h"
+      "every": "1h"
     },
     {
       "name": "actions",
@@ -893,12 +929,17 @@
     {
       "name": "activity",
       "group": "feeds",
-      "every": "30m"
+      "every": "15m"
+    },
+    {
+      "name": "advisories",
+      "group": "security",
+      "every": "1h"
     },
     {
       "name": "analyses",
       "group": "security",
-      "every": "6h"
+      "every": "1h"
     },
     {
       "name": "artifacts",
@@ -908,7 +949,7 @@
     {
       "name": "billing",
       "group": "account",
-      "every": "6h"
+      "every": "1h"
     },
     {
       "name": "branches",
@@ -923,7 +964,7 @@
     {
       "name": "deployments",
       "group": "ci",
-      "every": "1h"
+      "every": "30m"
     },
     {
       "name": "deps",
@@ -933,12 +974,12 @@
     {
       "name": "discussions",
       "group": "work",
-      "every": "2h"
+      "every": "1h"
     },
     {
       "name": "events",
       "group": "feeds",
-      "every": "30m"
+      "every": "15m"
     },
     {
       "name": "forks",
@@ -978,12 +1019,17 @@
     {
       "name": "notifs",
       "group": "feeds",
-      "every": "30m"
+      "every": "15m"
+    },
+    {
+      "name": "orgs",
+      "group": "account",
+      "every": "1h"
     },
     {
       "name": "outbound",
       "group": "account",
-      "every": "12h"
+      "every": "1h"
     },
     {
       "name": "planning",
@@ -1011,6 +1057,11 @@
       "every": "1h"
     },
     {
+      "name": "reported",
+      "group": "security",
+      "every": "1h"
+    },
+    {
       "name": "rulesets",
       "group": "repos",
       "every": "24h"
@@ -1028,7 +1079,7 @@
     {
       "name": "stars",
       "group": "audience",
-      "every": "6h"
+      "every": "1h"
     },
     {
       "name": "stats",
@@ -1038,7 +1089,7 @@
     {
       "name": "totals",
       "group": "account",
-      "every": "12h"
+      "every": "1h"
     },
     {
       "name": "traffic",

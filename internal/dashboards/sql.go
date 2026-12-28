@@ -47,9 +47,40 @@ func topSeries(table, tag, field, alias, where string) string {
 		topSeriesKept, tag, alias, tag, tag, timeBin, tag, field, field, tag, table, where)
 }
 
+// topRepoSeries is topSeries with a series per repository: each summed,
+// ranked and kept by its full name, and named by repoNameSQL. With `repo` as
+// the tag, two owners' repositories of one name were one series and one rank,
+// their days added together. The name is taken a level below the buckets,
+// over the rows themselves, because a window is not something a statement can
+// group by. `field` is 1 for a panel that counts rows.
+func topRepoSeries(table, field, alias, where string) string {
+	cols := "time, full_name, " + repoNameSQL + " AS name"
+	if field != "1" {
+		cols += ", " + field
+	}
+	return fmt.Sprintf("SELECT time, CASE WHEN rk <= %d THEN name ELSE 'other' END AS series,"+
+		" SUM(v) AS %s FROM (SELECT time, name, v,"+
+		" DENSE_RANK() OVER (ORDER BY total DESC, full_name) AS rk"+
+		" FROM (SELECT %s, full_name, name, SUM(%s) AS v, SUM(SUM(%s)) OVER (PARTITION BY full_name) AS total"+
+		" FROM (SELECT %s FROM %s WHERE $__timeFilter(time) AND %s) n GROUP BY 1, 2, 3) y) x"+
+		" GROUP BY 1, 2 HAVING SUM(v) > 0 ORDER BY 1",
+		topSeriesKept, alias, timeBin, field, field, cols, table, where)
+}
+
 // topSeriesKept is how many series a stacked panel names before folding the
 // rest: eight names and a remainder is what a legend a phone wide can show.
 const topSeriesKept = 8
+
+// repoNameSQL names a repository where the name is what tells two series or
+// two bars apart: by its short name, and by its full name when two owners'
+// repositories among the rows share the short one. A series is named by a
+// string, so two of one name are one series in the SQL stores, and a bar
+// chart that folds its tail into `other` groups by the label it draws. The
+// short name is what every other chart and table on the page shows, and an
+// account with no such pair never sees a full name here; one with alice/x
+// and acme/x sees the two.
+const repoNameSQL = "CASE WHEN MIN(full_name) OVER (PARTITION BY repo) =" +
+	" MAX(full_name) OVER (PARTITION BY repo) THEN repo ELSE full_name END"
 
 // agoSQL is a timestamp column less a column of seconds, which is how a row
 // dated when it was last seen gives the day it was opened. DataFusion refuses
@@ -57,6 +88,21 @@ const topSeriesKept = 8
 // writes the PostgreSQL form.
 func agoSQL(ts, seconds string) string {
 	return fmt.Sprintf("%s - arrow_cast(%s * 1000000000, 'Duration(Nanosecond)')", ts, seconds)
+}
+
+// laterSQL is a timestamp column plus a column of seconds, the other way
+// round: an alert dated when it was raised gives the instant it was resolved.
+// The 2.11.0 design compared the epoch instead,
+// CAST(date_part('epoch', time) AS BIGINT) + seconds against the range's
+// epoch bounds, since DataFusion refuses Int64 * INTERVAL. This is agoSQL's
+// cast, which DataFusion takes: one form for both directions, which toPG
+// already rewrites as seconds * INTERVAL '1 second', and which keeps the
+// comparison with $__timeFrom() and $__timeTo() a comparison of timestamps,
+// as every other range in these dashboards is. Measured on production's
+// InfluxDB 3 on 2026-12-08: 33 resolutions in thirty days from 406 resolved
+// Dependabot alerts, seconds_to_resolve an Int64, in 0.03 to 0.06 s.
+func laterSQL(ts, seconds string) string {
+	return fmt.Sprintf("%s + arrow_cast(%s * 1000000000, 'Duration(Nanosecond)')", ts, seconds)
 }
 
 // otherRows folds a ranked list into its first n rows and one row named
@@ -85,23 +131,59 @@ func latestPerRepo(fields []string) string {
 // latestPerRepoWithin is the same with the window named, for the one caller
 // that must not take the page's: see repoFlagsJoin.
 func latestPerRepoWithin(fields []string, window string) string {
-	return fmt.Sprintf("SELECT repo, %s FROM ("+
-		"SELECT *, ROW_NUMBER() OVER (PARTITION BY repo ORDER BY time DESC) AS rn"+
-		" FROM gh_repo WHERE %s AND %s) x WHERE rn = 1",
-		strings.Join(fields, ", "), window, RF)
+	return latestRowOf("gh_repo", fields, window, RF)
 }
 
-// latestSumSQL is the sum of a snapshot field, one row per partition, newest
-// wins.
-func latestSumSQL(table, field string, partition ...string) string {
-	p := "repo"
-	if len(partition) > 0 {
-		p = partition[0]
+// latestRowOf is the most recent row of each repository in a snapshot table,
+// for a table other than gh_repo or a filter other than RF. Partitioned by
+// the repository alone, so a repository whose tags changed, archived or made
+// public, is still one row: the newest. The repository is its full name, so
+// two owners' repositories of one name are two rows, and each row carries
+// both names, the short one for a table to show.
+func latestRowOf(table string, fields []string, window, filter string) string {
+	return fmt.Sprintf("SELECT repo, full_name, %s FROM ("+
+		"SELECT *, ROW_NUMBER() OVER (PARTITION BY full_name ORDER BY time DESC) AS rn"+
+		" FROM %s WHERE %s AND %s) x WHERE rn = 1",
+		strings.Join(fields, ", "), table, window, filter)
+}
+
+// liveOrArchived is the newest row of each repository, a live one's out of
+// gh_repo and an archived one's out of gh_repo_total, for the Overview's stars
+// and forks: see there for why the two tables and why full_name. A repository
+// in both, one archived inside the range, is still one row, whichever of the
+// two is newer.
+func liveOrArchived(fields []string) string {
+	cols := strings.Join(fields, ", ")
+	from := func(table, archived, filter string) string {
+		return fmt.Sprintf("SELECT time, full_name, %s FROM %s"+
+			" WHERE $__timeFilter(time) AND archived = '%s' AND %s", cols, table, archived, filter)
 	}
+	return fmt.Sprintf("SELECT full_name, %s FROM ("+
+		"SELECT *, ROW_NUMBER() OVER (PARTITION BY full_name ORDER BY time DESC) AS rn"+
+		" FROM (%s UNION ALL %s) u) x WHERE rn = 1",
+		cols, from("gh_repo", "false", RF), from("gh_repo_total", "true", RFA))
+}
+
+// latestSumSQL is the sum of a snapshot field over the newest row of each
+// series: each repository by its full name, and within it each value of the
+// tags `by` names, the twin of esLatestSum. Partitioned by the short name, two
+// owners' repositories of one name were one series, and the newer reading of
+// either hid the other's from the sum.
+func latestSumSQL(table, field string, by ...string) string {
 	return fmt.Sprintf("SELECT SUM(%s) AS value FROM (SELECT %s,"+
 		" ROW_NUMBER() OVER (PARTITION BY %s ORDER BY time DESC) AS rn"+
 		" FROM %s WHERE $__timeFilter(time) AND %s) x WHERE rn = 1",
-		field, field, p, table, RF)
+		field, field, strings.Join(append([]string{"full_name"}, by...), ", "), table, RF)
+}
+
+// latestSumWhereSQL is latestSumSQL over the rows a condition keeps, for a
+// snapshot whose series are one tag of a wider table: the newest row of each
+// repository among them, added up.
+func latestSumWhereSQL(table, field, where string) string {
+	return fmt.Sprintf("SELECT SUM(%s) AS value FROM (SELECT %s,"+
+		" ROW_NUMBER() OVER (PARTITION BY full_name ORDER BY time DESC) AS rn"+
+		" FROM %s WHERE $__timeFilter(time) AND %s AND %s) x WHERE rn = 1",
+		field, field, table, RF, where)
 }
 
 // jobLogSelector is the stream the Loki sink writes the job logs to: its
@@ -123,10 +205,10 @@ Loki sink enabled, this is the query:
 ` + jobLogSelector + ` |= "error"
 ` + "```" + `
 
-Set ` + "`every.joblogs`" + ` to switch the collection on. GitHub deletes job logs after
-the repository's retention period, ninety days by default, and answers 410
-afterwards, so an older log cannot be backfilled: what exists is what was
-captured while it was there.
+Set ` + "`every.families.joblogs`" + ` to switch the collection on. GitHub deletes job
+logs after the repository's retention period, ninety days by default, and
+answers 410 afterwards, so an older log cannot be backfilled: what exists is
+what was captured while it was there.
 
 Published to a Grafana that has a Loki datasource, with
 ` + "`cmd/publish_dashboard -loki <datasource-uid>`" + `, this panel shows those lines
@@ -136,8 +218,10 @@ instead of this note.
 // ── The repository's own flags ──────────────────────────────────────────────
 
 // repoFlagsJoin hangs `fork` and `archived` on a table of something else,
-// under the alias `f`, matched on the repository name. `on` is the column of
-// the outer query the repository is named by.
+// under the alias `f`, matched on the repository's full name. `on` is the
+// alias of the outer query's table, whose full_name is matched: by the short
+// name, alice/x's flags were hung on acme/x's rows as well, and an archived
+// one of the two hid the other's.
 //
 // Only gh_repo carries either: both are tags there and no other measurement
 // has them at all. Reading them costs a join, which is why the panels that
@@ -151,24 +235,33 @@ instead of this note.
 // pull request in one cannot be merged; a branch of a fork is upstream's
 // history and not the account's. Measured on 2026-09-17: the eight oldest open
 // pull requests were dependabot's in two archived repositories, every workflow
-// in "Workflows that never ran" was in an archived one, and 1,083 of the 1,208
-// branches in "Stale branches" were a fork's.
-// The lookup takes wholeHistory and never the page's range, which is the whole
-// difference between a fix and a fix that switches itself off. gh_repo is a
-// snapshot, so a repository's flags are only knowable where a sweep landed: on
-// a range holding none the join matches nothing, COALESCE reads every missing
-// flag as "not flagged", and all four panels quietly revert to listing what
-// nobody can act on. That is not a corner: measured on the production store on
-// 2026-09-17, gh_repo holds 59 rows at exactly one timestamp, so every range
-// that does not contain the last sweep has no flags at all, and which ranges
-// those are moves with the clock. The scan is free, which is what lets the
-// window be the unbounded one: one parquet file and 59 rows
-// (system.parquet_files, same day) against the forty thousand file limit the
-// other whole-history panels are measured against.
+// in "Workflows idle in the range" was in an archived one, and 1,083 of
+// the 1,208 branches in "Stale branches" were a fork's.
+// The lookup takes the picker's own window and never the page's range, which
+// is the whole difference between a fix and a fix that switches itself off.
+// gh_repo is a snapshot, so a repository's flags are only knowable where a
+// sweep landed: on a range holding none the join matches nothing, COALESCE
+// reads every missing flag as "not flagged", and all four panels quietly
+// revert to listing what nobody can act on. That is not a corner: measured on
+// the production store on 2026-09-17, gh_repo held 59 rows at exactly one
+// timestamp, so every range that did not contain the last sweep had no flags
+// at all, and which ranges those are moves with the clock.
+//
+// It read wholeHistory until 2.11.0, as the scan was free then: one parquet
+// file and 59 rows. It is not: gh_repo is written at every sweep, 1,954 ten
+// minute partitions by 2026-12-09 and twenty-four more a day, past Core's
+// default file limit of 432 at eighteen days and at the forty thousand in
+// about four years, when all four lists would have failed whole. The picker's
+// seven days lose nothing those lists can show: each filters on RF, which
+// lets through only the repositories the picker lists, each of them one with
+// a gh_repo row inside that window, and the newest flags of a repository are
+// in its newest row. The one repository RF lets through without such a row is
+// another owner's of the same short name that nothing collects any more, let
+// through by that short name alone, and its rows are listed unflagged.
 func repoFlagsJoin(on string) string {
 	return " LEFT JOIN (" +
-		latestPerRepoWithin([]string{"fork", "archived"}, wholeHistory) +
-		") f ON f.repo = " + on
+		latestPerRepoWithin([]string{"fork", "archived"}, pickerWindow) +
+		") f ON f.full_name = " + on + ".full_name"
 }
 
 // The predicates that go with it.

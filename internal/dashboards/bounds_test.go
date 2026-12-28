@@ -5,6 +5,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jmrplens/ghchronicle/v2/internal/grafana"
 )
 
 // The rule about a panel's own range, from the review of 2026-09-14, which
@@ -86,7 +89,7 @@ func TestNoTitleClaimsAPeriodTheBucketDoesNotKeep(t *testing.T) {
 						"year and the title claims %q", sec.Title, p.Title, strings.TrimSpace(claim))
 				}
 			}
-			if !strings.Contains(p.Desc, bucketFollowsRange) {
+			if !strings.Contains(p.Desc, "is one bucket, and the bucket widens with the range: a hundredth of it") {
 				t.Errorf("%s: %q buckets by $__dateBin and does not say the bucket follows "+
 					"the range", sec.Title, p.Title)
 			}
@@ -183,11 +186,14 @@ func TestNoPanelBoundsItselfWithASubquery(t *testing.T) {
 // wholeHistoryPanels is every panel that reads its measurement from the
 // beginning rather than over the dashboard range, and why a narrower bound
 // would change what it answers. Measured against the production database on
-// 2026-09-14 with system.parquet_files, against a limit of 40,000 files per
-// scan: the largest of them opens 991, which is 2.5 per cent of it.
+// 2026-09-14 and 17 with system.parquet_files, against a limit of 40,000 files
+// per scan: the largest of them, Oldest open alerts, opened 1,732, which is 4.3
+// per cent of it. The entries 2.11.0 added give the files each panel's query
+// opened on an InfluxDB 3.12.3 Core loaded with production's rows on
+// 2026-12-09 (see wholeHistory).
 //
-// The list is here so that a tenth is a deliberate act and so that the next
-// round has the reasons in one place rather than spread over six files.
+// The list is here so that each new one is a deliberate act and so that the
+// next round has the reasons in one place rather than spread over six files.
 var wholeHistoryPanels = map[string]string{
 	"Repositories created": "every repository the account ever created, and the table has no LIMIT; " +
 		"gh_repo_created, 69 files",
@@ -205,12 +211,43 @@ var wholeHistoryPanels = map[string]string{
 		"347 three days earlier because every sweep rewrote every open alert to move its age " +
 		"along. The collector no longer writes that age, so these two grow with the alerts " +
 		"rather than with the clock",
+	"Secret scanning alerts": "an alert is dated when it was raised and the table lists every one " +
+		"still open, as Oldest open alerts does, so a window drops exactly the alerts it is for; " +
+		"gh_secret_scanning_alert_item, one row per alert rewritten in place, 1 alert in production " +
+		"on 2026-12-14",
 	"Policy files": "each row is dated at the last commit that touched the path, so a file " +
 		"nobody has touched in a year is outside any window; gh_policy_file, 149 files",
 	"Dependabot ecosystems": "dated at the last commit to dependabot.yml, the same way; " +
 		"gh_dependabot_ecosystem, 45 files",
 	"Sponsorships": "dated the day the sponsorship began, one of them in 2021; " +
 		"gh_sponsorship, 4 files",
+	"Sponsorship activity": "dated when each activity happened, one of them in 2021; " +
+		"gh_sponsors_activity, new in 2.12.0, a handful of rows a year",
+	// The five below joined in 2.11.0. Production's InfluxDB 3 Enterprise
+	// lists no parquet file, so each gives the files its query opened under
+	// EXPLAIN ANALYZE on a 3.12.3 Core loaded with production's rows in time
+	// order on 2026-12-09: one file per ten minute partition that holds rows,
+	// since Core leaves one file per snapshot that rewrites a partition.
+	"Security advisories": "a published or closed advisory is one row dated when that happened, " +
+		"so the default thirty days lost it a month later; gh_repo_advisory, 3 rows in 3 files",
+	"Advisories reported": "the same: GHSA-fq4c-jvch-7jr8, published on 2026-10-25, was in no " +
+		"range of thirty days on 2026-12-08; gh_advisory_reported, 121 rows of 14 advisories in " +
+		"31 files, one more a day while any of them is open",
+	"Fixes sent for advisories": "a merged or closed fix is one row dated when that happened, as " +
+		"the advisories are; gh_advisory_fix, 8 rows in 2 files, one more a day while a fix " +
+		"is open",
+	"Time to resolve an alert": "an alert is dated when it was raised and the table lists the ones " +
+		"resolved in the range, which a bound on the raised date cuts at the range's length: 33 of " +
+		"406 resolved alerts took over thirty days; gh_dependabot_alert_item, 457 rows in 183 " +
+		"files, the table Oldest open alerts already reads whole",
+	"Scanning alerts resolved": "the same, by severity: 1,297 of 1,636 resolved alerts took over " +
+		"thirty days; gh_code_scanning_alert_item, 1,641 rows in 87 files, the same",
+	// 2.12.0. The table is new, so its size is the bill's: production's bill
+	// named its premium request lines on 2026-12-14.
+	"Premium requests by model": "the history ended when GitHub moved to AI credits on 2026-06-01, " +
+		"so any range of the last months holds none of it; gh_premium_request_usage, at most a " +
+		"row per model and day of the 42 days the bill charged premium requests on, 2025-11-13 " +
+		"to 2026-05-29, written once by a backfill and by no sweep since",
 }
 
 // saysItKeepsItsOwnWindow is how a panel tells the reader that the range
@@ -263,21 +300,21 @@ func TestEveryWholeHistoryWindowIsOnTheList(t *testing.T) {
 	}
 }
 
-// flagsLookup is the join repoFlagsJoin writes. It carries the unbounded
-// window and is not the panel reading its own measurement from the beginning:
-// it reads the newest gh_repo row per repository, a snapshot of 59 rows in one
-// parquet file on the production store, while the panel's own rows still
-// follow the dashboard range. So it is taken out before a panel is judged,
-// and the rule above keeps meaning what it says. The reason it must be
-// unbounded at all is in repoFlagsJoin.
+// flagsLookup is the join repoFlagsJoin writes. It reads the newest gh_repo
+// row per repository over the picker's seven days and not over the page's
+// range, while the panel's own rows still follow the dashboard range. It
+// carried the unbounded window until 2.11.0, and is still taken out before a
+// panel is judged, so that the rule above means what it says whatever window
+// the lookup takes. The reason it must not follow the range is in
+// repoFlagsJoin.
 //
-// One pattern for one lookup, deliberately. A second unbounded lookup gets its
-// own pattern here and its own entry in the file-limit accounting in bounds.go,
-// rather than this one widened to match both: a pattern loose enough to cover
-// two is loose enough to hide a panel that reads its whole measurement by
-// accident, which is the thing the rule above exists to catch.
+// One pattern for one lookup, deliberately. A second lookup outside the range
+// gets its own pattern here and its own entry in the file-limit accounting in
+// bounds.go, rather than this one widened to match both: a pattern loose
+// enough to cover two is loose enough to hide a panel that reads its whole
+// measurement by accident, which is the thing the rule above exists to catch.
 var flagsLookup = regexp.MustCompile(
-	`LEFT JOIN \(SELECT repo, fork, archived FROM .*?\) f ON f\.repo = \w+\.repo`,
+	`LEFT JOIN \(SELECT repo, full_name, fork, archived FROM .*?\) f ON f\.full_name = \w+\.full_name`,
 )
 
 // carriesWholeHistory says whether any store of a panel reads from the
@@ -315,11 +352,52 @@ func TestTheRepositoryFlagsAreReadOutsideTheRange(t *testing.T) {
 			if lookup == "" {
 				t.Fatalf("%s %s no longer joins the repository's own flags: %s", store, title, sql)
 			}
-			if strings.Contains(lookup, "$__timeFilter") || strings.Contains(lookup, "__timeGroup") ||
-				!strings.Contains(lookup, "30 years") {
+			if strings.Contains(lookup, "$__timeFilter") || strings.Contains(lookup, "__timeGroup") {
 				t.Errorf("%s %s reads the flags inside the dashboard range, so the exclusion "+
 					"turns itself off on a range holding no sweep: %s", store, title, lookup)
 			}
+			// The picker's window, which holds a row of every repository RF
+			// lets through, and nothing that grows with the clock: the whole
+			// history read 1,954 partitions of gh_repo on 2026-12-09.
+			if !strings.Contains(lookup, pickerWindow) || strings.Contains(lookup, wholeHistory) {
+				t.Errorf("%s %s reads the flags on another window than the picker's: %s",
+					store, title, lookup)
+			}
 		}
+	}
+}
+
+// TestTheBucketRuleIsWhatGrafanaRounds holds the examples every chart's
+// description gives of its bucket to what Grafana computes for the floor
+// they name, the way the Graphite dashboard's bucket variables compute the
+// bucket every store bins by: the range over a hundred, rounded, never under
+// the floor. The sentence said "a day over a month, a week over a year" on
+// charts of every floor, and over a month an hour's floor is six hours, and a
+// year is still a day.
+func TestTheBucketRuleIsWhatGrafanaRounds(t *testing.T) {
+	t.Parallel()
+	doc := graphiteDashboard(t)
+	day := 24 * time.Hour
+	for floor, examples := range map[string]map[time.Duration]string{
+		"1d": {30 * day: "1d", 699 * day: "1d", 700 * day: "7d"},
+		"1h": {30 * day: "6h", 365 * day: "1d"},
+		"5m": {day: "15m", 30 * day: "6h"},
+	} {
+		if _, ok := bucketRule[floor]; !ok {
+			t.Errorf("no rule for the floor %s", floor)
+		}
+		for span, want := range examples {
+			got, err := grafana.AutoIntervals(doc, span)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got[grBucketVar(floor)] != want {
+				t.Errorf("under a floor of %s a range of %s is a bucket of %s, and the rule's example "+
+					"says %s", floor, span, got[grBucketVar(floor)], want)
+			}
+		}
+	}
+	if len(bucketRule) != len(grBucketFloors) {
+		t.Errorf("a rule for %d floors, and the charts bin at %d", len(bucketRule), len(grBucketFloors))
 	}
 }

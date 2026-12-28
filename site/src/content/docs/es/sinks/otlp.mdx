@@ -111,9 +111,20 @@ service:
 Con ese pipeline, deja `raw: false`: el exportador del otro extremo es
 Prometheus, y la restricción sigue a los datos y no al protocolo.
 
+## Nada que migrar
+
+El destino envía los valores de hoy, con la forma de la versión que lo ejecuta,
+así que [`-migrate`](/ghchronicle/es/install/upgrading/#migraciones) no tiene
+nada que hacer aquí. Lo que el receptor conserva de una serie antigua termina
+donde empieza la nueva. Un campo que una versión hizo de una etiqueta se publica con la etiqueta que
+tenía: desde la 2.12.0, el `commit_author` de un commit como `author`, el
+`milestone_state` de un milestone como `state`, el `reviewer_login` de una
+revisión como `reviewer` y el `actor_login` de una rule suite como `actor`, así
+que ninguna serie cambia con la actualización.
+
 ## Por dónde seguir
 
-- [Elegir almacén](/ghchronicle/es/sinks/) compara OpenTelemetry con los otros nueve, y
+- [Elegir almacén](/ghchronicle/es/sinks/) compara OpenTelemetry con los demás, y
   lleva el registro de escrituras que todos comparten.
 - [Los dashboards](/ghchronicle/es/dashboards/) dice cuál de los cinco se dibuja
   contra cada almacén, y en qué se convierte un panel que un almacén no puede

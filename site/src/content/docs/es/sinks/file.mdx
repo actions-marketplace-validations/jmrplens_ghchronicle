@@ -152,9 +152,22 @@ Bajo la unidad de systemd blindada, el directorio tiene que estar en
 Ambos son el mismo error con dos ropajes: al proceso se le permite escribir casi
 en ningún sitio a propósito.
 
+## Nada que migrar
+
+El fichero, y la salida estándar, son un registro de lo que se escribió y
+cuándo, con la forma de la versión que lo escribió, y
+[`-migrate`](/ghchronicle/es/install/upgrading/#migraciones) los deja como
+están. Reproducido en un almacén, un fichero trae de vuelta todas las formas
+que contiene, y el almacén necesita entonces la migración otra vez.
+
+Un fichero escrito antes de la 2.10.0 guarda las ejecuciones y los jobs en su
+segundo. Reprodúcelo en un almacén antes de que ese almacén se mueva, nunca
+después, o sus ejecuciones vuelven al segundo junto a las movidas y el
+movimiento se debe otra vez.
+
 ## Por dónde seguir
 
-- [Elegir almacén](/ghchronicle/es/sinks/) compara el destino de fichero con los otros nueve, y
+- [Elegir almacén](/ghchronicle/es/sinks/) compara el destino de fichero con los demás, y
   lleva el registro de escrituras que todos comparten.
 - [Los dashboards](/ghchronicle/es/dashboards/) dice cuál de los cinco se dibuja
   contra cada almacén, y en qué se convierte un panel que un almacén no puede

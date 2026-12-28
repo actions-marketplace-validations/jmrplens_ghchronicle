@@ -16,6 +16,7 @@ package sink
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,62 @@ type Point struct {
 	Tags        map[string]string
 	Fields      map[string]any
 	Time        time.Time
+	// Past says the row is history read again, or for the first time long
+	// after it happened, and not something this sweep found to have just
+	// happened. A store that keeps rows takes it like any other, at its own
+	// date. The Reducer leaves it out: it publishes what a sweep found and a
+	// running total that says when, and has no date to put history at.
+	Past bool
+	// Own is the item's id when the item has an instant of its own inside
+	// its second, Within(Time, Own); zero otherwise. Like Past it is no part
+	// of the row. Time stays the second GitHub gave, and which of the two a
+	// store receives is decided per store by Settle: a store that still holds
+	// rows dated on the whole second gets the whole second, or every item read
+	// again would be stored twice.
+	Own int64
+	// Member names the item when several items of one identity are folded
+	// into one row by Settle (see foldRules), and is empty otherwise. Two
+	// points of one identity and two members are two items, not a batch
+	// carrying a row twice.
+	Member string
+	// Event is the instant Loki puts the point's line at when that is not
+	// Time, and zero otherwise. Like Past it is no part of the row, and no
+	// other sink reads it. Loki keeps one entry per instant and text and is
+	// handed every point, so a line an earlier release sent at another
+	// instant than the row's own is sent at that instant again, where Loki
+	// already holds it, rather than a second time at the row's: a job log
+	// line without a timestamp, which went to the job's completed_at.
+	Event time.Time
+}
+
+// Distinct keeps one point of each item, the last one given, in the place the
+// first one held. An item is what Key says: two members of one identity, or
+// two runs of one second, are two. Two reads that can both render a row, such as the
+// day's read of every open pull request and the read of what moved, must not
+// hand a sink the row twice: the write ledger reserves the whole batch before
+// it records any of it, so it lets both through, and a store keeps one row but
+// a sink that prints or streams what it is handed, stdout, the SQL file or
+// Loki, carries both. The last is kept because it is the later read.
+func Distinct(points []Point) []Point {
+	at := make(map[string]int, len(points))
+	out := make([]Point, 0, len(points))
+	for _, p := range points {
+		id := Key(p)
+		if i, seen := at[id]; seen {
+			if out[i].Own != p.Own {
+				// Two ids whose instants meet, which Within makes rare and
+				// not impossible: the earlier item is not stored, and this
+				// is the only place that can say so.
+				slog.Debug("two items share an instant and one is left out", "measurement", p.Measurement,
+					"kept", p.Own, "left", out[i].Own, "time", ownInstant(p).Format(time.RFC3339Nano))
+			}
+			out[i] = p
+			continue
+		}
+		at[id] = len(out)
+		out = append(out, p)
+	}
+	return out
 }
 
 // Sink accepts dated points. Implementations must be safe for concurrent use.

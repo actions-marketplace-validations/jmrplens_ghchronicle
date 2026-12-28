@@ -105,9 +105,18 @@ service:
 With that pipeline, keep `raw: false`: the exporter at the far end is
 Prometheus, and the constraint follows the data rather than the protocol.
 
+## Nothing to migrate
+
+The sink pushes today's values, in the shape of the release that runs it, so
+[`-migrate`](/ghchronicle/install/upgrading/#migrations) has nothing to do
+here. What the receiver keeps of an old series ends where the new one begins. A field a release made of a tag is published under the label the tag had:
+since 2.12.0 a commit's `commit_author` as `author`, a milestone's
+`milestone_state` as `state`, a review's `reviewer_login` as `reviewer` and a
+rule suite's `actor_login` as `actor`, so no series changes at the upgrade.
+
 ## Where to go next
 
-- [Choosing a store](/ghchronicle/sinks/) compares OpenTelemetry with the other nine,
+- [Choosing a store](/ghchronicle/sinks/) compares OpenTelemetry with the others,
   and holds the write ledger every one of them shares.
 - [The dashboards](/ghchronicle/dashboards/) says which of the five is drawn
   against which store, and what a panel a store cannot answer becomes.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jmrplens/ghchronicle/v2/internal/ghapi"
@@ -13,25 +14,48 @@ import (
 // RepoActivity collects the shape of work in a repository: commits per week,
 // the hour-of-week distribution, the workflows that exist and the discussions.
 //
-// The two `stats` endpoints used here are the ones that actually answer for
-// this account. `stats/code_frequency` and `stats/contributors` return 202 with
-// an empty body indefinitely and are deliberately not called.
-type RepoActivity struct{}
+// Of the `stats` endpoints only these two are called. `stats/code_frequency`
+// and `stats/contributors` are not: on 2026-09-07 they answered 202 on every
+// ask, and though since then a 202 starts the computation and a later ask
+// answers 200 (measured 2026-12-14), Commits already holds what they would
+// give, per commit and dated to it rather than to a week.
+//
+// The contributors list, `GET /repos/{r}/contributors`, is read: GitHub's own
+// count of commits on the default branch per account over the repository's
+// whole life, its apps included, which gh_commit, bounded by the window it
+// reads, cannot give. It answered at once on all 58 repositories asked on
+// 2026-12-14.
+type RepoActivity struct {
+	// Login is the account collected, which marks its own row of each
+	// contributors list as own, so a panel of the people other than the
+	// account can leave it out without knowing the login.
+	Login string
+	// Walk pages the contributors list. A sweep reads its first page of a
+	// hundred, the most commits first; a backfill reads it whole.
+	Walk Walk
+	// Refusals keeps the contributors list's 403, GitHub's answer for a
+	// history too large to list, for a day: a refusal carries no ETag and
+	// is charged in full every time it is asked.
+	Refusals *Refusals
+}
 
-func (RepoActivity) Collect(ctx context.Context, c *ghapi.Client, repo Repo, now time.Time) ([]sink.Point, error) {
+func (a RepoActivity) Collect(ctx context.Context, c *ghapi.Client, repo Repo, now time.Time) ([]sink.Point, error) {
 	base := repoTags(repo.Owner, repo.Name)
 	var points []sink.Point
 	for _, read := range []func(context.Context, *ghapi.Client, Repo, map[string]string, time.Time) ([]sink.Point, error){
-		weeklyCommitPoints, punchCardPoints, workflowPoints,
+		weeklyCommitPoints, punchCardPoints, workflowPoints, a.contributorPoints,
 	} {
 		pts, err := read(ctx, c, repo, base, now)
+		// A paged read that fails part way hands back the pages before the
+		// failure; dropped here, a backfill's contributors list lost its
+		// first hundred rows to an error on its second page.
+		points = append(points, pts...)
 		if err != nil {
 			if isSkippable(err) {
 				continue
 			}
 			return points, err
 		}
-		points = append(points, pts...)
 	}
 	return points, nil
 }
@@ -57,7 +81,16 @@ func weeklyCommitPoints(ctx context.Context, c *ghapi.Client, repo Repo, base ma
 	points := make([]sink.Point, 0, n)
 	for i := range n {
 		week := sunday.AddDate(0, 0, -7*(n-1-i))
-		f := map[string]any{"commits": part.All[i]}
+		// A fork's "all" is its upstream's history, synced in, and none of it
+		// the account's work: measured on 2026-11-17, the forks under
+		// targets.repos put six to seven thousand commits a week into
+		// "Commits per week" where the account's own were one or two. In a
+		// fork the account's commits are the owner's.
+		commits := part.All[i]
+		if repo.Fork && i < len(part.Owner) {
+			commits = part.Owner[i]
+		}
+		f := map[string]any{"commits": commits}
 		if i < len(part.Owner) {
 			f["owner_commits"] = part.Owner[i]
 		}
@@ -71,7 +104,14 @@ func weeklyCommitPoints(ctx context.Context, c *ghapi.Client, repo Repo, base ma
 // punchCardPoints reads the punch card, which is a distribution, not a
 // history: 168 buckets of day-of-week and hour. It is stamped now because it
 // describes the whole life of the repository as of this moment.
+//
+// A fork has none: its punch card is its upstream's whole history, which
+// GitHub does not split by author, and it put tens of thousands of commits by
+// other people into "Commits by hour of day".
 func punchCardPoints(ctx context.Context, c *ghapi.Client, repo Repo, base map[string]string, now time.Time) ([]sink.Point, error) {
+	if repo.Fork {
+		return nil, nil
+	}
 	var punch [][3]int
 	if _, _, err := c.GetJSON(ctx, repoPathPrefix+repo.FullName+"/stats/punch_card", &punch, ""); err != nil {
 		return nil, err
@@ -144,6 +184,75 @@ func workflowPoints(ctx context.Context, c *ghapi.Client, repo Repo, base map[st
 
 func twoDigits(n int) string { return fmt.Sprintf("%02d", n) }
 
+// contributor is one entry of a repository's contributors list.
+type contributor struct {
+	ID            int64  `json:"id"`
+	Login         string `json:"login"`
+	Type          string `json:"type"`
+	Contributions int    `json:"contributions"`
+	HTMLURL       string `json:"html_url"`
+}
+
+// contributorPoints reads the contributors list as a daily snapshot: a
+// contributor has no date of its own, and the list is a current state that
+// moves with every commit on the default branch, so each day's rows are
+// stamped at 00:00 UTC and rewritten through the day.
+//
+// The row is keyed by the contributor's GitHub id and the login is a field:
+// a login can be renamed, and as a tag a rename opened a second row on the
+// day it happened. The list leaves out every commit whose author GitHub cannot
+// tie to an account (it names those only when asked with anon=1, and then by
+// an email, which is not asked).
+//
+// A fork has none: its default branch is its upstream's history, synced in,
+// and its list is the upstream's. A repository with no commits answers 204,
+// which decodes to no entry and writes nothing.
+func (a RepoActivity) contributorPoints(ctx context.Context, c *ghapi.Client, repo Repo, base map[string]string, now time.Time) ([]sink.Point, error) {
+	if repo.Fork {
+		return nil, nil
+	}
+	day := now.UTC().Truncate(24 * time.Hour)
+	var points []sink.Point
+	most := a.Walk.limit(1)
+	for page := 1; page <= most; page++ {
+		path := fmt.Sprintf("%s%s/contributors?per_page=100", repoPathPrefix, repo.FullName)
+		if page > 1 {
+			path += "&page=" + strconv.Itoa(page)
+		}
+		var list []contributor
+		if _, _, err := a.Refusals.GetJSON(ctx, c, path, &list, ""); err != nil {
+			if page > 1 && (isSkippable(err) || isPaginationLimit(err)) {
+				return points, nil
+			}
+			return points, err
+		}
+		for _, who := range list {
+			if who.ID == 0 || who.Login == "" {
+				continue // an anonymous entry, which only anon=1 lists
+			}
+			fields := map[string]any{
+				"contributors": 1, "contributions": who.Contributions, "login": who.Login,
+				// GitHub types its apps' accounts Bot. An account run by a
+				// script but registered as a person (actions-user,
+				// step-security-bot, measured on 2026-12-14) is typed User and
+				// is a person here too: nothing in the answer says otherwise.
+				"bot": who.Type == "Bot",
+				"own": a.Login != "" && strings.EqualFold(who.Login, a.Login),
+			}
+			points = append(points, sink.Point{
+				Measurement: "gh_contributor",
+				Tags:        merge(base, map[string]string{"contributor": strconv.FormatInt(who.ID, 10)}),
+				Fields:      withURL(fields, who.HTMLURL),
+				Time:        day,
+			})
+		}
+		if len(list) < 100 {
+			break
+		}
+	}
+	return points, nil
+}
+
 // Discussions collects the forum half of a repository.
 //
 // Discussions are invisible to every issue and pull request endpoint, and an
@@ -180,6 +289,7 @@ type Discussions struct {
 const discussionsQuery = `
 query($owner: String!, $name: String!, $first: Int!, $comments: Int!, $replies: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
+    databaseId
     discussions(first: $first, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
       totalCount
       pageInfo { hasNextPage endCursor }
@@ -188,17 +298,17 @@ query($owner: String!, $name: String!, $first: Int!, $comments: Int!, $replies: 
         answerChosenAt answerChosenBy { login }
         answer { author { login } }
         closed closedAt stateReason
-        author { login }
+        author { ` + actorFields + ` }
         category { name isAnswerable }
         reactions { totalCount }
         comments(first: $comments) {
           totalCount
           nodes {
             databaseId createdAt url upvoteCount isAnswer
-            author { login }
+            author { ` + actorFields + ` }
             replies(first: $replies) {
               totalCount
-              nodes { databaseId createdAt url upvoteCount author { login } }
+              nodes { databaseId createdAt url upvoteCount author { ` + actorFields + ` } }
             }
           }
         }
@@ -209,8 +319,9 @@ query($owner: String!, $name: String!, $first: Int!, $comments: Int!, $replies: 
 
 // discussionActor is the login of whoever chose an answer, and of whoever
 // wrote it. GitHub declares both nullable, a deleted account answering as
-// null, so both are reached through a pointer. The three authors below keep
-// the anonymous shape instead: login() names that shape in its signature.
+// null, so both are reached through a pointer. The three authors below are
+// actors, asked with their id and whether they are an app, as every author a
+// row names in a field is (actorFields).
 type discussionActor struct {
 	Login string `json:"login"`
 }
@@ -239,10 +350,8 @@ type discussionNode struct {
 	Closed      bool       `json:"closed"`
 	ClosedAt    *time.Time `json:"closedAt"`
 	StateReason string     `json:"stateReason"`
-	Author      *struct {
-		Login string `json:"login"`
-	} `json:"author"`
-	Category struct {
+	Author      *actor     `json:"author"`
+	Category    struct {
 		Name         string `json:"name"`
 		IsAnswerable bool   `json:"isAnswerable"`
 	} `json:"category"`
@@ -255,19 +364,15 @@ type discussionNode struct {
 			URL         string    `json:"url"`
 			UpvoteCount int       `json:"upvoteCount"`
 			IsAnswer    bool      `json:"isAnswer"`
-			Author      *struct {
-				Login string `json:"login"`
-			} `json:"author"`
-			Replies struct {
+			Author      *actor    `json:"author"`
+			Replies     struct {
 				TotalCount int `json:"totalCount"`
 				Nodes      []struct {
 					DatabaseID  int64     `json:"databaseId"`
 					CreatedAt   time.Time `json:"createdAt"`
 					URL         string    `json:"url"`
 					UpvoteCount int       `json:"upvoteCount"`
-					Author      *struct {
-						Login string `json:"login"`
-					} `json:"author"`
+					Author      *actor    `json:"author"`
 				} `json:"nodes"`
 			} `json:"replies"`
 		} `json:"nodes"`
@@ -309,6 +414,12 @@ func (d Discussions) Collect(ctx context.Context, c *ghapi.Client, repo Repo, _ 
 	}
 	var res struct {
 		Repository struct {
+			// Asked here rather than taken from the listing, so that a
+			// comment this walk reads carries the repo_id the account-wide
+			// walk writes for the same comment: one row written by two
+			// families, and a field only one of them set would come and go
+			// with whichever wrote it last.
+			DatabaseID  int64                `json:"databaseId"`
 			Discussions discussionConnection `json:"discussions"`
 		} `json:"repository"`
 	}
@@ -326,6 +437,11 @@ func (d Discussions) Collect(ctx context.Context, c *ghapi.Client, repo Repo, _ 
 		}
 		res.Repository.Discussions.Nodes = nil
 		if err := c.GraphQL(ctx, discussionsQuery, vars, &res); err != nil {
+			if n := smallerPage(err, first); n > 0 {
+				first = n
+				page--
+				continue
+			}
 			// Discussions can be switched off, which is not a failure. A
 			// spent budget answers the same call and is.
 			if isSkippableGraphQL(err) {
@@ -334,7 +450,10 @@ func (d Discussions) Collect(ctx context.Context, c *ghapi.Client, repo Repo, _ 
 			return points, err
 		}
 		nodes := res.Repository.Discussions.Nodes
-		points = append(points, discussionPoints(nodes, base, repo.FullName, d.Login)...)
+		if id := res.Repository.DatabaseID; id != 0 {
+			repo.ID = id
+		}
+		points = append(points, discussionPoints(nodes, base, repo, d.Login)...)
 		pi := res.Repository.Discussions.PageInfo
 		if !pi.HasNextPage || len(nodes) == 0 || d.Walk.past(nodes[len(nodes)-1].UpdatedAt) {
 			break
@@ -344,7 +463,7 @@ func (d Discussions) Collect(ctx context.Context, c *ghapi.Client, repo Repo, _ 
 	return points, nil
 }
 
-func discussionPoints(nodes []discussionNode, base map[string]string, full, user string) []sink.Point {
+func discussionPoints(nodes []discussionNode, base map[string]string, repo Repo, user string) []sink.Point {
 	var points []sink.Point
 	for i := range nodes {
 		d := &nodes[i]
@@ -375,6 +494,9 @@ func discussionPoints(nodes []discussionNode, base map[string]string, full, user
 		// Closing is a separate act from answering, and a thread closed as
 		// OUTDATED or DUPLICATE is not the same fact as one closed RESOLVED.
 		fields["closed"] = d.Closed
+		// Who opened it is a field: the number names the discussion, and an
+		// account renamed would make it a second row as a tag.
+		authorFields(fields, "author", d.Author)
 		if d.StateReason != "" {
 			fields["state_reason"] = d.StateReason
 		}
@@ -385,7 +507,6 @@ func discussionPoints(nodes []discussionNode, base map[string]string, full, user
 			Measurement: "gh_discussion",
 			Tags: merge(base, map[string]string{
 				"category": d.Category.Name,
-				"author":   login(d.Author),
 				// Whether the category even allows an answer. A question with
 				// no answer in a category that cannot be answered is not an
 				// unanswered question.
@@ -402,13 +523,13 @@ func discussionPoints(nodes []discussionNode, base map[string]string, full, user
 		// anyone else's, and not the reply to a reply, which is where most of
 		// the back and forth in a thread happens.
 		for _, cm := range d.Comments.Nodes {
-			points = append(points, discussionComment(user, full, d, threadComment{
-				ID: cm.DatabaseID, By: login(cm.Author), URL: cm.URL,
+			points = append(points, discussionComment(user, repo, d, threadComment{
+				ID: cm.DatabaseID, By: cm.Author, URL: cm.URL,
 				Upvotes: cm.UpvoteCount, IsAnswer: cm.IsAnswer, When: cm.CreatedAt,
 			}))
 			for _, rp := range cm.Replies.Nodes {
-				points = append(points, discussionComment(user, full, d, threadComment{
-					ID: rp.DatabaseID, ReplyTo: cm.DatabaseID, By: login(rp.Author),
+				points = append(points, discussionComment(user, repo, d, threadComment{
+					ID: rp.DatabaseID, ReplyTo: cm.DatabaseID, By: rp.Author,
 					URL: rp.URL, Upvotes: rp.UpvoteCount, When: rp.CreatedAt,
 				}))
 			}
@@ -427,7 +548,7 @@ type threadComment struct {
 	// ReplyTo is the comment this answers, or zero for a comment left on the
 	// thread itself.
 	ReplyTo  int64
-	By       string
+	By       *actor
 	URL      string
 	Upvotes  int
 	IsAnswer bool
@@ -437,10 +558,16 @@ type threadComment struct {
 // discussionComment renders one comment or reply with the identity the
 // account-wide walk gives the same thing, so the two converge on one row
 // instead of writing two.
-func discussionComment(user, full string, d *discussionNode, c threadComment) sink.Point {
+func discussionComment(user string, repo Repo, d *discussionNode, c threadComment) sink.Point {
+	full := repo.FullName
 	fields := map[string]any{
 		"comments": 1, "upvotes": c.Upvotes, "title": d.Title,
+		// The accepted answer as a field only, for the account walk's
+		// reason: see discussionCommentNode.point.
 		"answers": boolInt(c.IsAnswer), "url": c.URL,
+		// The account walk reads this off the comment's repository; here the
+		// listing that found the repository has already said it.
+		"private": repo.Private,
 	}
 	if c.ReplyTo != 0 {
 		fields["reply_to"] = c.ReplyTo
@@ -449,16 +576,16 @@ func discussionComment(user, full string, d *discussionNode, c threadComment) si
 	// would give gh_discussion_comment two shapes, and half its rows would
 	// answer "was this thread ever answered" with nothing at all.
 	d.context().addTo(fields)
+	withRepoID(fields, repo.ID)
+	authorFields(fields, "author", c.By)
 	return sink.Point{
 		Measurement: "gh_discussion_comment",
 		Tags: merge(fullNameTags(full), map[string]string{
-			"user":      user,
-			"own":       boolTag(isOwn(full, user)),
-			"is_answer": boolTag(c.IsAnswer),
-			"is_reply":  boolTag(c.ReplyTo != 0),
-			"author":    c.By,
-			"comment":   strconv.FormatInt(c.ID, 10),
-			"number":    strconv.Itoa(d.Number),
+			"user":     user,
+			"own":      boolTag(isOwn(full, user)),
+			"is_reply": boolTag(c.ReplyTo != 0),
+			"comment":  strconv.FormatInt(c.ID, 10),
+			"number":   strconv.Itoa(d.Number),
 		}),
 		Fields: fields,
 		Time:   c.When,

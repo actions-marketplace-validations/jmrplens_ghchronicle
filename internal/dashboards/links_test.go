@@ -106,7 +106,8 @@ func checkLinkPlacement(t *testing.T, store string, p map[string]any, influxLink
 	desc, _ := p["description"].(string)
 	options, _ := p["options"].(map[string]any)
 	content, _ := options["content"].(string)
-	if !strings.Contains(desc, noLink[store]) && !strings.Contains(content, noteLink) {
+	why, _, _ := strings.Cut(noLink[store], ", so the ")
+	if !strings.Contains(desc, why) && !strings.Contains(content, noteLink) {
 		t.Errorf("%s: %q lost a link column the InfluxDB dashboard has and does not say so", store, title)
 	}
 }
@@ -178,9 +179,9 @@ func TestRunTablesJoinOneDeclarationPerWorkflow(t *testing.T) {
 	panels := rendered(t, "influxdb")
 	for _, title := range []string{"Workflows", "Workflows that keep failing"} {
 		sql := sqlOf(t, mustPanel(t, panels, title))
-		if !strings.Contains(sql, "LEFT JOIN (SELECT repo, path, MAX(url) AS url FROM gh_workflow") ||
-			!strings.Contains(sql, "GROUP BY 1, 2) w ON") {
-			t.Errorf("%s joins gh_workflow without one row per (repo, path): %s", title, sql)
+		if !strings.Contains(sql, "LEFT JOIN (SELECT full_name, path, MAX(url) AS url FROM gh_workflow") ||
+			!strings.Contains(sql, "GROUP BY 1, 2) w ON w.full_name = r.full_name AND w.path = r.workflow") {
+			t.Errorf("%s joins gh_workflow without one row per (full_name, path): %s", title, sql)
 		}
 	}
 }
@@ -193,9 +194,9 @@ func TestRunTablesJoinOneDeclarationPerWorkflow(t *testing.T) {
 func TestRedBranchCommitsAreNewestFirst(t *testing.T) {
 	t.Parallel()
 	sql := sqlOf(t, mustPanel(t, rendered(t, "influxdb"), "Commits behind a red branch"))
-	m := regexp.MustCompile(`ORDER BY (\d+) DESC LIMIT`).FindStringSubmatch(sql)
+	m := regexp.MustCompile(`ORDER BY (\d+) DESC\b`).FindStringSubmatch(sql)
 	if m == nil {
-		t.Fatalf("no positional ORDER BY ... DESC LIMIT in %s", sql)
+		t.Fatalf("no positional ORDER BY ... DESC in %s", sql)
 	}
 	columns := regexp.MustCompile(`AS "([^"]+)"`).FindAllStringSubmatch(sql[:strings.Index(sql, " FROM ")], -1)
 	n, _ := strconv.Atoi(m[1])
@@ -213,12 +214,17 @@ func TestRedBranchCommitsAreNewestFirst(t *testing.T) {
 // `/rules/{id}`, which gh_ruleset_version already carries and gh_ruleset
 // should; until it does its link says owner only.
 var ownerOnlyURL = map[string]bool{
-	"gh_repo_policy": true, "gh_key": true, "gh_billing_usage": true,
+	"gh_repo_policy": true, "gh_key": true, "gh_billing_usage": true, "gh_org_billing_usage": true,
 	"gh_branch_protection": true, "gh_traffic": true,
 	"gh_dependabot_alert": true, "gh_dependabot_alert_item": true,
-	"gh_code_scanning_alert": true, "gh_code_scanning_alert_item": true,
+	// A secret scanning alert's page answered an anonymous GET 404 on
+	// 2026-12-14, as the other two kinds of alert do.
+	"gh_code_scanning_alert": true, "gh_code_scanning_alert_item": true, "gh_secret_scanning_alert_item": true,
 	"gh_ruleset": true, "gh_deployment": true, "gh_environment": true,
 	"gh_star": true, "gh_security_feature": true,
+	// Until it is published, an advisory's page opens for its author and the
+	// repository's maintainers alone.
+	"gh_repo_advisory": true, "gh_advisory_reported": true, "gh_advisory_fix": true,
 }
 
 // TestOwnerOnlyPagesSaySo holds every link of the InfluxDB dashboard to the
@@ -250,7 +256,10 @@ func TestOwnerOnlyPagesSaySo(t *testing.T) {
 			statement, _ := target["rawSql"].(string)
 			statements = append(statements, statement)
 		}
-		sql := strings.Join(statements, "\n")
+		// A table read through a union by name, which gives it a column it
+		// may lack, is that table: the subquery's own parentheses would
+		// otherwise hide it from the side a qualifier closes.
+		sql := strings.NewReplacer(commitsRead, "gh_commit", runsRead, ciRun).Replace(strings.Join(statements, "\n"))
 		owner := false
 		if q := qualified.FindStringSubmatch(sql); q != nil {
 			side := regexp.MustCompile(`FROM (gh_[a-z_]+)\b[^()]*(?:\([^()]*\)[^()]*)*\) ` + q[1] + `\b`)

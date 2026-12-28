@@ -56,6 +56,14 @@ func newFixtureServer(t *testing.T) *fixtureServer {
 	t.Cleanup(f.srv.Close)
 	f.Client = ghapi.New("test-token", 0)
 	f.Client.SetBaseURL(f.srv.URL)
+	// A route that answers 502 here does it on purpose, every time, so the
+	// client's one retry of it is asked at once rather than after a pause.
+	f.Client.SetRetryPause(0)
+	// And a query answered 502 or 504 here stands for GitHub's timeout,
+	// which takes ten seconds to arrive and this server answers at once, so
+	// the client reads it as the timeout whatever the time. A 500 and a 503
+	// are never the timeout, and the client still asks them once more.
+	f.Client.SetTimeoutWindow(0)
 	return f
 }
 
@@ -285,6 +293,36 @@ func find(t *testing.T, points []sink.Point, measurement string, want map[string
 		}
 	}
 	t.Fatalf("no %s point with tags %v among %d points", measurement, want, len(points))
+	return sink.Point{}
+}
+
+// findWith returns the first point whose tags or fields include every pair in
+// want, a field compared as its printed value: a login is a field since
+// 2.12.0, and a test names the row it wants by it.
+func findWith(t *testing.T, points []sink.Point, measurement string, want map[string]string) sink.Point {
+	t.Helper()
+	for _, p := range points {
+		if p.Measurement != measurement {
+			continue
+		}
+		match := true
+		for k, v := range want {
+			got, tagged := p.Tags[k]
+			if !tagged {
+				if f, ok := p.Fields[k]; ok {
+					got = fmt.Sprint(f)
+				}
+			}
+			if got != v {
+				match = false
+				break
+			}
+		}
+		if match {
+			return p
+		}
+	}
+	t.Fatalf("no %s point with tags or fields %v among %d points", measurement, want, len(points))
 	return sink.Point{}
 }
 

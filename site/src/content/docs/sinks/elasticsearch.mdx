@@ -77,6 +77,13 @@ same fourteen-day traffic window every six hours replaces fourteen documents
 instead of adding fourteen more, which is the same convergence InfluxDB gives
 for free.
 
+The one difference is that `index` replaces a document whole, where InfluxDB
+and PostgreSQL merge a later row's fields into the one they hold. A field a
+later write leaves out is therefore gone here: a backfill of `commits` writes
+no gate on an older commit whose checks GitHub no longer serves, so InfluxDB
+and PostgreSQL keep the gate they held and Elasticsearch loses it, and the
+dashboard counts that commit's gate as `unknown`.
+
 <Aside type="caution" title="A bulk request answers 200 even when items failed">
   Elasticsearch reports per-item verdicts inside a successful response. The sink
   reads them, logs each refused document with the cluster's own reason, and
@@ -87,11 +94,17 @@ for free.
 ## No mapping is written
 
 The sink creates no index template. Dynamic mapping gives every string field a
-`.keyword` sub-field, which is what the dashboard aggregates on.
+`.keyword` sub-field, which is what the dashboard aggregates on, and takes a
+field's type from the first document that carries it, so the sink writes a
+whole float as `10.0`: written as `10`, which ghchronicle did up to 2.8.1, it
+is mapped `long`, and every fractional value summed over that field afterwards
+is truncated. An index mapped then keeps its mapping until it is recreated.
 
 If you want explicit mappings, create the index templates before the first
 write. Nothing in the sink depends on them; only the panels' choice of
-`.keyword` does.
+`.keyword` does. [`-migrate`](#what-a-migration-does-here) reads the mapping
+before it asks whose rows an index holds, so a template that maps strings as
+`keyword`, with no `.keyword` sub-field, is read from the field itself.
 
 ## The dashboard
 
@@ -99,13 +112,138 @@ write. Nothing in the sink depends on them; only the panels' choice of
 InfluxDB one, as Lucene filters and aggregations over **one** datasource
 pointing at `<prefix>-*`, because each target names its own index in its query.
 
-Set the datasource's time field to `@timestamp`. A per-item table there is the
-newest documents themselves; everything else is a bucket aggregation.
+The panels read the default prefix, `ghchronicle`, and no other: with another
+prefix the dashboard is empty, and publishing it prints a warning. `-setup`
+writes `ghchronicle`; run over a configuration that names another prefix, as
+the one `-setup` wrote from 2.4.0 to 2.8.0 does (`ghchronicle-`, which with
+the sink's own hyphen is `ghchronicle--gh_repo`), it says so and keeps that
+prefix unless told otherwise, because the rows already stored are not sent again to new
+indices: moving them is a reindex of each index into its new name. Set the
+datasource's time field to `@timestamp`; the one ghchronicle creates has it. A
+per-item table there is the newest documents themselves, or the newest document
+of each item where an item has several; everything else is a bucket aggregation.
 OpenSearch works through the same plugin.
+
+Two things a query cannot do there, and the panels that need them say so. It
+cannot join two indices, so Work elsewhere has no Stars column and the
+community profile keeps the API's issue template flag rather than the count of
+templates. And it cannot ask about one window while it reads another: the
+Overview and Every repository, ever count an archived repository the default
+filter sets aside from its documents of the last seven days, where the SQL
+stores ask whether the collector still writes it, so a range that ended more
+than a week ago leaves those repositories out.
+
+## What a migration does here
+
+When a release changes what a measurement's documents are keyed by,
+[`-migrate`](/ghchronicle/install/upgrading/#migrations) finds the documents
+of the old shape by counting the ones that carry the old tag, and applying the
+change sets the index aside in three steps. **Measured against Elasticsearch
+9.5.3**:
+
+1. The index stops taking writes, through `PUT <index>/_block/write`.
+2. It is cloned to `<index>-<instant>`, the instant in UTC and in lower case,
+   as an index name has to be, for example
+   `ghchronicle-gh_discussion_comment-20261001t091004`, and the clone has to
+   hold as many documents as the index before anything else happens.
+3. The index is deleted, and the sink's next write creates it again, with a
+   mapping of its own.
+
+Before the change is applied, the plan asks whose rows the index holds and
+which repositories they belong to, with a terms aggregation on whatever field
+the mapping makes aggregatable: the `.keyword` sub-field dynamic mapping gives a
+string, or the field itself where a template maps it as `keyword`. The buckets
+have to add up to every document that holds the field, or the answer is not
+taken: measured on 9.5.3, an aggregation on `user.keyword` over an index whose
+template mapped `user` as `keyword` answered no buckets and no error, which
+read as an index holding nobody else's rows, and a value past the sub-field's
+`ignore_above` is in no bucket either. A document without the field is a row
+that names nobody, which the plan says as such.
+
+A step that fails before the delete takes the write block off again, so a
+cluster that refused the clone goes on taking the sink's writes, and the
+change stays pending with the cluster's reason. A delete that fails is looked
+at again before anything is undone: measured through a proxy that answered 502
+to a delete the cluster carried out, the index was gone, so the clone, the one
+copy of its documents, is kept and the change recorded as applied; only an
+index still there has its block taken off and its clone deleted. The API key needs the
+`manage` and `delete_index` privileges on the prefix's indices; a key that can
+only write is refused that way.
+
+The clone keeps the write block, and ghchronicle deletes it once it has been
+kept 24 hours: after a sweep of the service, at the next start of any run, or
+at the next `-migrate -yes`. Until then undoing the change is deleting the new
+index and cloning the copy back under its name. Every query of the shipped
+dashboard names its index whole, `_index:ghchronicle-gh_discussion_comment`,
+so no panel reads the clone: a panel's query over `ghchronicle-*` counted the
+one new document and not the clone's three. A Kibana data view over the same
+pattern without that filter does read it, for the day it is kept.
+
+**What GitHub no longer serves is carried over from the clone** for a change
+whose old tags are said as fields in the new shape, which 2.9.0's Dependabot
+alerts are. Once the refill ends, the clone and the index are compared item by
+item, the clone is searched for the documents of the items the index lacks, by
+their keyword fields, and the sink writes them in the new shape, under the id that shape gives them: in the
+containerised suite, an alert the refill did not write came back with its
+severity, relationship and scope as fields. A number in a document is a float
+when its text has a point or an exponent, whatever the mapping says: up to
+2.8.1 the sink wrote a float of 7 as `7`, so a float field whose first
+document was whole is mapped `long` and keeps 8.2 in the source. A whole number
+is a float only where the mapping says so, and is written back as `7.0` there
+and as `7` where the clone mapped it `long`. A carry that fails leaves the refill owed, and the clone is not
+deleted while it is.
+
+**The move of 2.10.0 writes before it deletes.** A run or a job keyed at its
+second is moved to an instant of its own (see [To
+2.10.0](/ghchronicle/install/upgrading/#to-2100)) by `-migrate -yes` alone,
+never by a start. The index is blocked, cloned to `<index>-<instant>` and
+unblocked; the documents on a whole second, found by a script on
+`@timestamp`, are read from a point in time a thousand at a time, and each is
+written at its own instant under the id the sink gives it, with `create`, so a
+document a sweep already wrote there is kept. Only the documents whose new one
+was taken are deleted, a page at a time, and a refused write deletes nothing.
+ghchronicle deletes the clone 24 hours later. A cluster that refuses scripts
+cannot be asked whether the move is owed, and the plan says so.
+
+**A prune deletes by the id it read.** Rows a release no longer writes, each
+only where the index holds the document that replaces it, are removed by
+`-migrate -yes` alone, never by a start. The documents are found with
+composite aggregations and read from a point in time, and each is deleted by
+the `_id` it was read with, never one worked out again from its values. They
+are counted first, and an index that holds none of them is not cloned;
+otherwise the index is blocked, cloned to `<index>-<instant>` and unblocked,
+the documents are deleted a thousand to a bulk request, and they are counted
+again: none may be there. ghchronicle deletes the clone 24 hours later.
+
+**A renamed repository's doubles are deleted the same way.** The documents of
+an old name whose instant and every other tag the new name also holds are
+deleted by `-migrate -yes` alone, after GitHub says the old name still leads to
+the same repository, from the same clone as any prune of the index. A start
+asks for the names of each id over the last thirty days by GET alone: [what a
+renamed repository leaves](/ghchronicle/install/upgrading/#what-a-renamed-repository-leaves).
+
+**A reshape writes before it deletes.** When a release makes tags fields (see
+[what a reshape does in each
+store](/ghchronicle/install/upgrading/#what-a-reshape-does-in-each-store)),
+`-migrate -yes` alone, never a start, counts the documents that hold an old
+tag, and an index that holds none is not cloned; otherwise it is cloned to
+`<index>-<instant>`, and every document is read from a point in time, in the
+order of its instant. The documents of each new identity that hold an old tag
+are folded into the one document of the identity's new `_id`, written with
+`create`, a 409 being a document a sweep wrote there since, or written over
+where the document already there is in the new shape and the fold counts or
+joins what another held; only then is each old document deleted, by the `_id`
+it was read with. The index is counted again, and no document may hold an old
+tag. A run cut short between a write and its delete leaves both shapes of
+those identities, which the next run folds again; where the rows count several
+items, a document written over then counts the old ones a second time until
+they are read again, and the clone holds them as they were. ghchronicle deletes
+the clone 24 hours later. Until the index is reshaped the sink is handed each
+old tag back from its field, so a document keeps the `_id` it had.
 
 ## Where to go next
 
-- [Choosing a store](/ghchronicle/sinks/) compares Elasticsearch with the other nine,
+- [Choosing a store](/ghchronicle/sinks/) compares Elasticsearch with the others,
   and holds the write ledger every one of them shares.
 - [The dashboards](/ghchronicle/dashboards/) says which of the five is drawn
   against which store, and what a panel a store cannot answer becomes.

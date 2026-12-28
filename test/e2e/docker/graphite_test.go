@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -18,6 +19,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jmrplens/ghchronicle/v2/internal/migrate"
+	"github.com/jmrplens/ghchronicle/v2/internal/sink"
 )
 
 // What a real Graphite does with what the sink writes, and whether the paths
@@ -47,12 +51,57 @@ const graphitePrefix = "github"
 // table like the rest.
 var graphiteUntabled = []string{"gh_job_log"}
 
+// graphiteCarries is, by measurement, every tag a reshape made a field and the
+// field it became: what Graphite, which keeps the old shape of every reshape,
+// is handed back as a tag.
+func graphiteCarries() map[string]map[string]string {
+	out := map[string]map[string]string{}
+	for _, m := range migrate.Registry {
+		if m.Kind != migrate.Reshape {
+			continue
+		}
+		if out[m.Measurement] == nil {
+			out[m.Measurement] = map[string]string{}
+		}
+		maps.Copy(out[m.Measurement], m.Carry)
+	}
+	return out
+}
+
+// graphitePointsByMeasurement is the oracle as Graphite receives it: each
+// point with the old shape's tags put back from their fields, by the code the
+// sink's Settle runs, so the paths it computes are the paths carbon holds.
+func graphitePointsByMeasurement(tb testing.TB, sweep *pushSweep) map[string][]sqlStoresPoint {
+	tb.Helper()
+	out := map[string][]sqlStoresPoint{}
+	for _, p := range oldShapedPoints(tb, sweep) {
+		out[p.Measurement] = append(out[p.Measurement], p)
+	}
+	return out
+}
+
+// oldShapedPoints is the oracle as a store that keeps the old shape of every
+// reshape receives it: Graphite for good, and the SQL file and Telegraf until
+// -migrate -yes records each reshape applied there, which no run of this
+// suite's sweep has.
+func oldShapedPoints(tb testing.TB, sweep *pushSweep) []sqlStoresPoint {
+	tb.Helper()
+	carries := graphiteCarries()
+	points := pushPoints(tb, sweep)
+	for i, p := range points {
+		if carry := carries[p.Measurement]; len(carry) > 0 {
+			points[i].Tags = sink.ShapedBack(sink.Point{Measurement: p.Measurement, Tags: p.Tags, Fields: p.Fields}, carry).Tags
+		}
+	}
+	return points
+}
+
 func TestGraphiteTagsMatchTheTableTheDashboardsIndexFrom(t *testing.T) {
 	s := Start(t)
 	ctx := t.Context()
 	sweep := pushSweepRun(ctx, t, s)
 	table := graphiteTable(t)
-	points := pushPointsByMeasurement(t, sweep)
+	points := graphitePointsByMeasurement(t, sweep)
 
 	t.Run("every measurement the sweep produced is in the table", func(t *testing.T) {
 		for measurement := range points {
@@ -147,7 +196,7 @@ func TestGraphitePutsEachTagValueOnTheNodeTheTableSays(t *testing.T) {
 	// what makes groupByNode(path, gn(m, "repo")) group by the repository
 	// rather than by the license: the whole path is computed from the table
 	// and the oracle, and the store is asked for that exact path.
-	for measurement, list := range pushPointsByMeasurement(t, sweep) {
+	for measurement, list := range graphitePointsByMeasurement(t, sweep) {
 		tags, ok := table[measurement]
 		if !ok {
 			continue
@@ -183,7 +232,7 @@ func TestGraphiteKeepsTheDateOfTheEvent(t *testing.T) {
 	})
 
 	t.Run("a daily snapshot keeps its own day", func(t *testing.T) {
-		at := graphiteWhen(t, trafficDayAt)
+		at := graphiteWhen(t, trafficDayAt())
 		graphiteWantPoint(ctx, t, s, "github.traffic.octocat_hello-world.views.octocat.hello-world.count", at, 120)
 	})
 
@@ -195,7 +244,7 @@ func TestGraphiteKeepsTheDateOfTheEvent(t *testing.T) {
 		// letters, digits, "_", "-" and ":" in a node, so the parentheses
 		// arrive as underscores. They are written all the same, because a tag
 		// left out would move every node after it.
-		at := graphiteWhen(t, runFinishedAt)
+		at := graphiteWhen(t, runFinishedAt())
 		graphiteWantPoint(ctx, t, s,
 			"github.workflow_run._none_.success.push.octocat_hello-world.octocat.hello-world._none_.duration_seconds",
 			at, 220)
@@ -233,19 +282,20 @@ func TestGraphiteKeepsTheDateOfTheEvent(t *testing.T) {
 	// rather than on the sink; the SQL and Elasticsearch suites, which keep
 	// the instant, ask it instead.
 	t.Run("nothing dated was restamped with the sweep's clock", func(t *testing.T) {
+		requireTheSuiteDay(t, "the instant points are looked for from")
 		for _, path := range []string{
 			"github.star.octocat_hello-world.octocat.hello-world.alice.starred",
 			"github.traffic.octocat_hello-world.views.octocat.hello-world.count",
 			"github.workflow_run._none_.success.push.octocat_hello-world.octocat.hello-world._none_.duration_seconds",
 		} {
-			graphiteWantNothingSince(ctx, t, s, path, sweep.Started)
+			graphiteWantNothingSince(ctx, t, s, path, sweep.Now)
 		}
 	})
 }
 
 // graphiteWantNothingSince fails when a path holds any value from at onwards.
 //
-// The window opens at the start of the sweep rather than at the current slot
+// The window opens at the sweep's instant rather than at the current slot
 // because whisper rounds a point down to the start of its archive interval,
 // which is an hour here: a point written now sits at the top of this hour,
 // which is earlier than now.
@@ -429,8 +479,10 @@ func graphiteHasNumber(points []sqlStoresPoint) bool {
 }
 
 // graphiteNumberOf is the name of the first numeric field of a point, in the
-// order the sink writes them: a string is not a metric, and a field whose name
-// is also a tag's is dropped, as in the line protocol.
+// order the sink writes them: a string is not a metric, a field whose name is
+// also a tag's is dropped, as in the line protocol, and so is an id the sink
+// leaves out. Without that last rule gh_star_given's repo_id, which sorts
+// before repo_stars, named a path the sink never writes.
 func graphiteNumberOf(p sqlStoresPoint) (field string, ok bool) {
 	fields := make([]string, 0, len(p.Fields))
 	for k := range p.Fields {
@@ -439,6 +491,9 @@ func graphiteNumberOf(p sqlStoresPoint) (field string, ok bool) {
 	sort.Strings(fields)
 	for _, k := range fields {
 		if _, clash := p.Tags[k]; clash {
+			continue
+		}
+		if sink.Identifier(p.Measurement, k) {
 			continue
 		}
 		switch p.Fields[k].(type) {

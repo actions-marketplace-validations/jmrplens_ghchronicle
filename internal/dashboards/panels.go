@@ -13,6 +13,7 @@ package dashboards
 
 import (
 	"maps"
+	"math"
 	"strings"
 )
 
@@ -95,6 +96,21 @@ func optAny(o Opts, key string) (any, bool) {
 	return v, ok
 }
 
+// leadingSorts is the columns a table is sorted by ascending ahead of `sort`:
+// `sort_leading`, one name or a list of them.
+func leadingSorts(o Opts) []string {
+	if s := optString(o, "sort_leading", ""); s != "" {
+		return []string{s}
+	}
+	var out []string
+	for _, v := range optList(o, "sort_leading") {
+		if s, ok := v.(string); ok && s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func optList(o Opts, key string) []any {
 	if v, ok := o[key].([]any); ok {
 		return v
@@ -171,10 +187,19 @@ func timeseries(a panelArgs, o Opts) map[string]any {
 	if stack == "normal" && drawStyle == "bars" {
 		fill, gradient = 50, "none"
 	}
+	// Points where the series is sparse, and none where it is dense. A line
+	// needs two points, so under `never` a series with one value in the range
+	// drew nothing at all while its legend read the value: measured on the
+	// 2.6.1 review against Grafana 13.2.1, the one merged pull request of the
+	// fixture left "Time to merge over time" an empty grid in all five
+	// stores, and a snapshot written once (stars, artifact storage, the rate
+	// budget) did the same in Graphite and Elasticsearch. `auto` draws the
+	// points while they are fewer than the plot has room for, which is every
+	// daily bin of a month, and leaves a year of them a line.
 	custom := map[string]any{
 		"drawStyle": drawStyle, "lineWidth": 1,
 		"fillOpacity": optInt(o, "fill", fill), "gradientMode": gradient,
-		"showPoints": "never", "spanNulls": false,
+		"showPoints": "auto", "spanNulls": false,
 		"stacking": map[string]any{"mode": stack, "group": "A"},
 	}
 	if optBool(o, "min_zero", true) {
@@ -188,8 +213,12 @@ func timeseries(a panelArgs, o Opts) map[string]any {
 	}
 	// `short` here is a count: stars, pull requests, runs. An axis reading
 	// 0.25 and a legend saying "Mean: 0.750" of them is arithmetic nobody
-	// asked for.
+	// asked for. And the count is written out rather than scaled, as a bar's
+	// is: `short` with no decimals rounds every tick between two thousands
+	// to the same label, and "Commits per week" read 2K 2K 2K 1K 1K up its
+	// axis in production on 2026-11-17.
 	if unit == "short" {
+		defaults["unit"] = "none"
 		defaults["decimals"] = 0
 	}
 	display := optString(o, "display", "")
@@ -240,15 +269,25 @@ func binned(p map[string]any, o Opts) {
 
 func barchart(a panelArgs, o Opts) map[string]any {
 	p := base("barchart", a)
-	p["fieldConfig"] = map[string]any{
-		"defaults": map[string]any{
-			"unit": optString(o, "unit", "short"), "color": map[string]any{"mode": panelClassicPalette},
-			"custom": map[string]any{
-				"lineWidth": 1, "fillOpacity": 80, "gradientMode": "hue", "axisSoftMin": 0,
-			},
+	unit := optString(o, "unit", "short")
+	defaults := map[string]any{
+		"unit": unit, "color": map[string]any{"mode": panelClassicPalette},
+		"custom": map[string]any{
+			"lineWidth": 1, "fillOpacity": 80, "gradientMode": "hue", "axisSoftMin": 0,
 		},
-		"overrides": overridesOf(o),
 	}
+	// `short` on a bar is a count, as on a line: a bar of one open alert
+	// stood on an axis ticked every 0.05 up to 2, and three events on one
+	// ticked every 0.2. Whole numbers put the ticks on whole numbers too.
+	// And the count is written out rather than scaled: `short` with no
+	// decimals rounds every tick between two thousands to the same "1K", so
+	// an axis up to 2,100 read 1K 1K 1K 1K 2K in production (Pull requests
+	// by author, 2026-11-17), and a bar of 2,092 read "2 K".
+	if unit == "short" {
+		defaults["unit"] = "none"
+		defaults["decimals"] = 0
+	}
+	p["fieldConfig"] = map[string]any{"defaults": defaults, "overrides": overridesOf(o)}
 	orientation := "horizontal"
 	if !optBool(o, "horizontal", true) {
 		orientation = "vertical"
@@ -283,7 +322,7 @@ func table(a panelArgs, o Opts) map[string]any {
 			"align": "auto", "cellOptions": map[string]any{"type": "auto"}, "filterable": false,
 			"minWidth": tableMinWidth,
 		}},
-		"overrides": hideLinkedFrom(overridesOf(o)),
+		"overrides": roomForHeadings(hideLinkedFrom(overridesOf(o)), o),
 	}
 	footer := any(map[string]any{"show": false, "reducer": []any{"sum"}, "countRows": false})
 	if v, ok := optAny(o, "footer"); ok {
@@ -299,9 +338,10 @@ func table(a panelArgs, o Opts) map[string]any {
 	// where the title promises they are. A store whose frame has no such
 	// column is not left unsorted: measured on Grafana 13.2.1, a sort key
 	// naming a column that is not there is skipped and the next one still
-	// sorts.
+	// sorts. So a list of leading columns names each store's own, where the
+	// stores draw one verdict under different names (Pages sites).
 	sortBy := []any{}
-	if s := optString(o, "sort_leading", ""); s != "" {
+	for _, s := range leadingSorts(o) {
 		sortBy = append(sortBy, map[string]any{"displayName": s, "desc": false})
 	}
 	if s := optString(o, "sort", ""); s != "" {
@@ -361,14 +401,17 @@ func gauge(a panelArgs, o Opts) map[string]any {
 	if v, ok := optAny(o, "maxv"); ok {
 		maxv = v
 	}
-	p["fieldConfig"] = map[string]any{
-		"defaults": map[string]any{
-			"unit": optString(o, "unit", "percent"), "min": optInt(o, "minv", 0), "max": maxv,
-			"color":      map[string]any{"mode": "thresholds"},
-			"thresholds": map[string]any{"mode": "absolute", "steps": steps},
-		},
-		"overrides": overridesOf(o),
+	defaults := map[string]any{
+		"unit": optString(o, "unit", "percent"), "min": optInt(o, "minv", 0), "max": maxv,
+		"color":      map[string]any{"mode": "thresholds"},
+		"thresholds": map[string]any{"mode": "absolute", "steps": steps},
 	}
+	// A rate of nothing is no number, and a gauge with no value draws an empty
+	// dial, which reads as a broken panel; see noValueOf.
+	if v := optString(o, "no_value", ""); v != "" {
+		defaults["noValue"] = v
+	}
+	p["fieldConfig"] = map[string]any{"defaults": defaults, "overrides": overridesOf(o)}
 	p["options"] = map[string]any{
 		"reduceOptions": map[string]any{
 			"calcs": []any{"lastNotNull"}, "fields": "", "values": false,
@@ -383,6 +426,13 @@ func piechart(a panelArgs, o Opts) map[string]any {
 	p["fieldConfig"] = map[string]any{
 		"defaults": map[string]any{
 			"unit": optString(o, "unit", "short"), "color": map[string]any{"mode": panelClassicPalette},
+			// The legend writes each share with the field's decimals, none
+			// unless set (Grafana's PieChartPanel, percentOfTotal.toFixed), so
+			// production's `other` of 22 events in 7,329 over thirty days, 0.3
+			// per cent, read "other 0%" on 2026-12-09, a slice the reader took
+			// for an empty one. One decimal draws it as 0.3%, at the cost of a
+			// tooltip writing a count as 22.0.
+			"decimals": 1,
 			"custom": map[string]any{"hideFrom": map[string]any{
 				"legend": false, "tooltip": false, "viz": false,
 			}},
@@ -544,10 +594,90 @@ func colorOf(name, color string) any {
 	}})
 }
 
+// roomForHeadings widens every column a table gives a width to the width its
+// heading needs, the arrow of a column it is sorted by included. A width is
+// chosen for what the column holds, and the heading is what a reader reads it
+// by: the 2.12.0 review found "Number" drawn as "Numbei", "Delete on merge" as
+// "elete on merge" and "Community profile" as "Community prof", each a width
+// set below its own heading. The overrides are copied, since one list is
+// handed to every store's panel.
+func roomForHeadings(overrides []any, o Opts) []any {
+	sorted := map[string]bool{optString(o, "sort", ""): true}
+	for _, s := range leadingSorts(o) {
+		sorted[s] = true
+	}
+	out := make([]any, len(overrides))
+	for i, raw := range overrides {
+		out[i] = raw
+		ov, _ := raw.(map[string]any)
+		matcher, _ := ov["matcher"].(map[string]any)
+		name, _ := matcher["options"].(string)
+		props, _ := ov["properties"].([]any)
+		if matcher["id"] != "byName" || name == "" {
+			continue
+		}
+		need := headingWidth(name, sorted[name])
+		var widened []any
+		for j, rawProp := range props {
+			prop, _ := rawProp.(map[string]any)
+			if w, ok := prop["value"].(int); ok && prop["id"] == panelWidthField && w < need {
+				if widened == nil {
+					widened = append([]any{}, props...)
+				}
+				widened[j] = map[string]any{"id": panelWidthField, "value": need}
+			}
+		}
+		if widened != nil {
+			out[i] = map[string]any{"matcher": matcher, "properties": widened}
+		}
+	}
+	return out
+}
+
+// headingWidth is what a column's heading needs not to be cut. Grafana 13.3
+// draws a heading in Inter at 14 pixels, weight 500, spaced 0.15 pixels a
+// character, inside six pixels of padding each side, and the arrow of the
+// column a table is sorted by takes twenty more: measured on the capture
+// Grafana of the 2.12.0 review (2026-12-15), whose canvas gave the width of
+// each character below, against what it drew: "Number" cut at 60 pixels,
+// where this asks for 68.
+func headingWidth(name string, sorted bool) int {
+	w := 12.0
+	for _, r := range name {
+		c, ok := interWidths[r]
+		if !ok {
+			c = 9
+		}
+		w += c + 0.15
+	}
+	if sorted {
+		w += 20
+	}
+	return int(math.Ceil(w))
+}
+
+// interWidths is Inter's advance at 14 pixels, weight 500, in pixels.
+var interWidths = map[rune]float64{
+	'0': 9, '1': 6, '2': 9, '3': 9, '4': 10, '5': 8, '6': 9, '7': 9, '8': 9, '9': 9,
+	'a': 9, 'b': 9, 'c': 8, 'd': 9, 'e': 9, 'f': 7, 'g': 9, 'h': 9, 'i': 4, 'j': 4, 'k': 8, 'l': 4, 'm': 12,
+	'n': 9, 'o': 9, 'p': 9, 'q': 9, 'r': 5, 's': 8, 't': 6, 'u': 9, 'v': 8, 'w': 12, 'x': 8, 'y': 8, 'z': 8,
+	'A': 10, 'B': 9, 'C': 10, 'D': 10, 'E': 8, 'F': 8, 'G': 11, 'H': 10, 'I': 4, 'J': 9, 'K': 9, 'L': 8, 'M': 13,
+	'N': 11, 'O': 11, 'P': 9, 'Q': 11, 'R': 9, 'S': 9, 'T': 10, 'U': 10, 'V': 10, 'W': 14, 'X': 10, 'Y': 10,
+	'Z': 9, ' ': 4, '(': 5, ')': 5, '-': 7, '.': 4, ',': 4, '\'': 4, '/': 5, ':': 4, '%': 13,
+}
+
 // dayWidth is the narrowest a column of days may be. Grafana renders the
 // unit as words, "6.43 years" and "3.9 weeks", and at seventy pixels those
 // read ".43 years" and ".9 weeks".
 const dayWidth = 100
+
+// notRead is what a tile says where the store holds no reading of the
+// selection at all: the collector writes the stars and forks, the artifact
+// storage and the cache as one row per repository each time it reads them, 0
+// when there is nothing to count, so no row is no reading rather than none of
+// it. The account's own snapshots, which every sweep rewrites whole, say it
+// over a range no sweep reached.
+const notRead = "not read"
 
 // noValueOf is what one value of a stat group reads when its query answers
 // nothing.
@@ -555,11 +685,35 @@ const dayWidth = 100
 // A stat panel with no value draws an empty space, and a group draws that
 // space under the value's own label: "Time to review by someone else" was a
 // labeled hole in the middle of six numbers, which reads as a broken panel
-// rather than as an answer. Grafana's `noValue` fills it with a sentence. It
-// is for a null that means something, not for a zero: a count that is genuinely
-// zero already prints 0.
+// rather than as an answer. The sentence fills it, and it is for a null that
+// means something, not for a zero: a count that is genuinely zero already
+// prints 0.
+//
+// A total of nothing is null as well, the SQL stores' SUM of no rows, and a
+// stat group whose every value was null drew a panel with nothing in it at
+// all, not even the names: Grafana sizes a tile's text by its value, and an
+// empty one is drawn at nought pixels (measured on Grafana 13.2.1, "Open
+// alerts" and "Traffic in range" over a repository with nothing in it). So
+// every value a group can have none of says so.
+//
+// It is a value mapping of the null, in the text color, rather than
+// Grafana's `noValue`, which is drawn in the color of the field's lowest
+// threshold. The success rate and the signed share start at red, so over a
+// range with no run "none decided" read in the color of a failed build, and
+// "no commits" in that of unsigned work, beside "no runs" in the text color
+// (Grafana 13.2.1, on the 2.6.2 review). NaN is matched as well as null, so
+// that a share of nothing a store answers as NaN reads as the words and not as
+// "NaN".
 func noValueOf(name, text string) any {
-	return override(name, []any{map[string]any{"id": "noValue", "value": text}})
+	if text == "" {
+		panic("a value with nothing to read needs words: " + name)
+	}
+	return override(name, []any{map[string]any{"id": "mappings", "value": []any{
+		map[string]any{"type": "special", "options": map[string]any{
+			"match":  "null+nan",
+			"result": map[string]any{"text": text, "color": "text", "index": 0},
+		}},
+	}}})
 }
 
 func unitOf(name, unit string, w int) any {
@@ -570,7 +724,26 @@ func unitOf(name, unit string, w int) any {
 	if w > 0 {
 		props = append(props, map[string]any{"id": panelWidthField, "value": w})
 	}
+	if unit == "d" {
+		// Grafana writes a count of zero days as "0 day", which is what a
+		// repository pushed to today read as its idle time in production.
+		// The value stays the number underneath, so the column still sorts.
+		props = append(props, map[string]any{"id": "mappings", "value": []any{
+			map[string]any{"type": "value", "options": map[string]any{
+				"0": map[string]any{"text": "today", "index": 0},
+			}},
+		}})
+	}
 	return override(name, props)
+}
+
+// dayCount is a column of a number of days that is a setting rather than a
+// span of time, such as how long an organization keeps its logs: in Grafana's
+// unit of days, 90 read "12.9 weeks" (Organizations: policy, 2.12.0 review),
+// where the setting a reader compares it with is 90 days. The width is the
+// column's own, set beside it.
+func dayCount(name string) any {
+	return override(name, []any{map[string]any{"id": "unit", "value": "suffix: days"}})
 }
 
 // Every link column shares one data link: the cell's own raw value, opened

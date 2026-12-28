@@ -8,6 +8,19 @@ import { Aside } from "@astrojs/starlight/components";
 
 ## Cosas que parecen errores y no lo son
 
+**`targets.user names X, which GitHub now calls Y (id N); set targets.user: Y`.**
+La cuenta configurada se renombró, y la ejecución la sigue por su id: recoge
+con el login nuevo y avisa en cada arranque hasta que el ajuste lo diga.
+`-migrate` quita las filas que tienen los dos logins. Ver [una cuenta
+renombrada](/ghchronicle/es/configuration/targets/#una-cuenta-renombrada).
+
+**`account renamed: rows read from now on carry the new login`.** Otra cuenta
+que nombra una fila, un stargazer, un autor, un revisor, se renombró, como dice
+el id junto a su login. Desde la 2.12.0 el login es un campo, así que nada se
+duplica en un almacén con la forma de esta versión: una fila ya guardada
+conserva el login viejo hasta que una pasada vuelve a leer el elemento. Se dice
+una vez por proceso, con el id, los dos logins y la medida.
+
 **`not available (403)` o `(404)`.** La función está apagada en ese repositorio,
 o el token no la ve. Dependabot, code scanning, las discusiones y el grafo de
 dependencias responden así cuando están desactivados. El colector anota el hecho
@@ -22,18 +35,26 @@ Administration (lectura); las alertas necesitan `security_events`. Ver
 **Una función encendida y nada recogido de ella.** Code scanning activado esta
 mañana, Dependabot encendido, un foro abierto: el colector preguntó antes de que
 lo hicieras, le dijeron que no, y recuerda ese rechazo un día en vez de pagarlo
-en cada pasada. Se nota como muy tarde al día siguiente, y reiniciar el proceso
-vuelve a preguntar en el acto. Ver
+en cada pasada. Se nota como muy tarde al día siguiente, también tras un
+reinicio; borrar [el fichero de caché junto al fichero de
+estado](/ghchronicle/es/configuration/#la-caché-que-hay-a-su-lado) vuelve a
+preguntar en el acto. Ver
 [un rechazo también se recuerda](/ghchronicle/es/api/#un-rechazo-también-se-recuerda).
 
 **`still being computed by GitHub (202)`.** GitHub calcula los endpoints
 `stats/*` de forma asíncrona y responde 202 con cuerpo vacío mientras trabaja.
 La siguiente pasada suele conseguir los números.
 
-Dos de ellos no lo hacen nunca. En una cuenta personal
-`stats/code_frequency` y `stats/contributors` devuelven 202 con cuerpo vacío
-indefinidamente, que es por lo que este proyecto no los llama: las líneas
-añadidas y quitadas salen del colector de commits.
+En una línea `collector failed` de la familia `deps` es un informe SBOM que
+GitHub no había terminado a los quince segundos. No se pierde nada: la siguiente
+pasada de la familia pide el mismo informe, y las filas de cambios del
+repositorio esperan con él.
+
+Dos de los endpoints `stats/*` no se piden nunca, así que nunca aparecen aquí.
+`stats/code_frequency` y `stats/contributors` devolvían 202 con cuerpo vacío a
+cada pregunta en septiembre de 2026, y responden 200 desde entonces cuando un
+202 ha puesto en marcha el cálculo (medido el 2026-12-14); en cualquier caso
+las líneas añadidas y quitadas salen del colector de commits, por commit.
 
 **`pagination is limited for this resource` (422).** El final de un feed de
 actividad, no un fallo. GitHub sirve tres páginas del feed de eventos y rechaza
@@ -43,16 +64,85 @@ la cuarta.
 GitHub sigue devolviendo los últimos catorce días que _tuvieron_ datos, no los
 últimos catorce días. El colector anota lo que le dicen.
 
+**`cache file not read, the first pass of each family pays in full`.** El
+fichero de caché que hay junto al fichero de estado quedó cortado, dañado o
+escrito en otro formato, así que no se lee en absoluto, y el siguiente guardado
+lo sobrescribe. Cuesta una pasada de cada familia a precio completo y no pierde
+nada; ver [la caché que hay a su
+lado](/ghchronicle/es/configuration/#la-caché-que-hay-a-su-lado).
+
+**`which repositories moved could not be asked, reading those it did not answer
+for`.** La consulta que dice a `commits`, `issues` e `issueevents` qué
+repositorios leer falló, o respondió por algunos de ellos. Cada repositorio del
+que no dijo nada se lee como si no se hubiera preguntado, así que no se pierde
+nada y la pasada cuesta lo que costaba antes de que existiera la consulta; ver
+[preguntar primero qué se movió](/ghchronicle/es/api/cost/#preguntar-primero-qué-se-movió).
+
+**`outbound search read fewer items than it counts, GitHub serves a thousand at
+most`.** GitHub sirve mil resultados de una búsqueda y ni uno más, y la cuenta
+tiene más que eso en uno de los estados que busca `outbound`, las pull requests
+fusionadas por ejemplo. Se quedan los mil que se movieron más recientemente, y
+la línea se dice una vez por recuento; ver [qué alcanza que una pasada
+no](/ghchronicle/es/how/backfill/#qué-alcanza-que-una-pasada-no).
+
+**`NOTICE: column ... already exists, skipping` de psql.** Reproducir el fichero
+del destino SQL en una base de datos que ya tiene sus tablas. El fichero
+declara cada tabla y cada columna de campo que escribe, porque no puede
+preguntar cuáles existen, y PostgreSQL lo dice por cada una que ya está, con un
+`relation ... already exists` para la tabla. No ha fallado nada.
+
+**`repository renamed; -migrate removes the rows both names hold`.** Una
+pasada listó el id de un repositorio con otro nombre que el listado anterior:
+se renombró o se transfirió. Nada se vuelve a leer desde el principio: cada
+marca que el fichero de estado guarda por nombre pasó al nombre nuevo, y
+`carried` dice cuáles. Lo que cada familia lee en una pasada normal se lee otra
+vez con el nombre nuevo, al lado de las filas de los mismos días que tiene el
+nombre antiguo, y esas son las que `-migrate` lista y `-migrate -yes` quita.
+Las filas que solo tiene el nombre antiguo se quedan con él. Ver [un
+repositorio se conoce por su
+id](/ghchronicle/es/how/#un-repositorio-se-conoce-por-su-id).
+
+**`targets.repos names jmrplens/cxxward, which GitHub now calls
+jmrplens/safekeel (id 1475026730): collected as jmrplens/safekeel; update the
+configuration`.** Un nombre de `repos` se renombró o se transfirió, y GitHub
+aún lo responde con una redirección al id del repositorio. Se recoge una vez,
+con el nombre de GitHub, y la línea se dice una vez por proceso. Pon el nombre
+nuevo en la configuración: la redirección dura solo hasta que alguien coge el
+nombre antiguo, y entonces el nombre configurado nombra al otro repositorio. La
+misma línea con `targets.exclude matches` dice que una entrada de `exclude`
+nombra un nombre anterior de un repositorio, que sigue excluido. Ver [un
+repositorio renombrado o
+transferido](/ghchronicle/es/configuration/targets/#un-repositorio-renombrado-o-transferido).
+
 **Una familia que no aparece nunca en el log.** Aún no le toca. Con una cadencia
 de doce horas, medio día de logs puede legítimamente no mencionar nunca
-`account`.
+`stats`. Una familia de seis horas o más también puede tocarle y estar esperando
+su turno detrás de otra, y el log la nombra bajo `waiting` en
+`slow families due together take turns`; ver
+[las familias lentas se turnan](/ghchronicle/es/configuration/cadences/#las-familias-lentas-se-turnan).
 
 ## Cosas que sí son errores
 
 **`github.token is empty and GITHUB_TOKEN is unset`.** Exactamente lo que dice.
 
+**`targets.user X is now account M, not N whose history this state file
+holds`.** GitHub dio el login configurado a otra cuenta: la cuenta cuya
+historia guardan el fichero de estado y los almacenes lo renombró, y alguien
+tomó el login viejo. `GET /user/N` responde el login que tiene ahora la cuenta
+N; pon `targets.user` con él. Para recoger al nuevo dueño del login, arranca
+con otro fichero de estado y otros almacenes. Lo mismo para `targets.orgs`, con
+`GET /organizations/N`. Ver [una cuenta
+renombrada](/ghchronicle/es/configuration/targets/#una-cuenta-renombrada).
+
+**`targets.user X is no account GitHub knows`.** El login configurado no
+responde nada y el fichero de estado no guarda id para él, lo que nunca hace
+uno nuevo, ni uno que escribió 2.11.0 o anterior, y el del Action es nuevo
+salvo que se restaure con `actions/cache`: una cuenta renombrada no deja redirección
+desde su login viejo. `GET /user/{id}` con el id de la cuenta dice su login
+actual.
+
 **`every.families.<name>: unknown collector`.** El nombre no es una familia. El
-mensaje lista las treinta y cuatro que existen, en un paréntesis tras los dos
+mensaje lista las treinta y seis que existen, en un paréntesis tras los dos
 puntos.
 
 **`groups: is empty`.** `groups: []` no recogería absolutamente nada. Omite la
@@ -86,12 +176,73 @@ repositorios en una familia, así que se reintentará en vez de darse por hecha.
 Que falle un repositorio es normal; que fallen todos es el token, la red o una
 caída.
 
+**`collector failed` que nombra un `500`, un `502 Bad Gateway`, un `503` o un
+`504 Gateway Timeout`.** GitHub no terminó la respuesta a una petición, en su
+pasarela o en la aplicación, o no la terminó el almacenamiento del que se lee
+el log de un job. El cliente pregunta una vez más dos segundos después y no dice
+nada de ello, así que una línea como esta es una petición que falló dos veces, y
+la siguiente pasada vuelve a preguntar. Una consulta GraphQL se vuelve a
+preguntar del mismo modo, salvo por una respuesta: un `502` o un `504` que tardó
+los diez segundos de GitHub en volver es una consulta demasiado grande, que los
+colectores que tienen una página más pequeña vuelven a preguntar con ella. Una
+línea que dice que la consulta es demasiado grande para una sola petición es
+una que agotó el tiempo incluso con la página más pequeña, o en un recorrido
+sin página más pequeña que pedir. Lo leído antes se escribe, un relleno no
+anota ese repositorio como recorrido, y la pasada siguiente lo vuelve a leer.
+
+**`state not saved` o `cache file not saved`.** El usuario con el que corre el
+colector no pudo poner el fichero en su sitio. Cada uno de los dos se escribe
+con un nombre temporal en el directorio que nombra el fichero de estado y
+después se renombra a su sitio, así que o no se puede escribir en ese
+directorio, o no existe y no se puede crear, o el propio fichero no se puede
+sustituir con un renombrado. Nada de lo que aprende una pasada sobrevive
+entonces a un reinicio: el siguiente arranque recoge todas las familias y vuelve
+a recorrer la lista de estrellas, el historial entero de estrellas y las pull
+requests en coautoría. En un contenedor es un directorio del anfitrión montado
+sin entregárselo al uid 65532, un volumen nuevo montado en otro sitio que no sea
+`/var/lib/ghchronicle`, o cualquier volumen nuevo con una imagen anterior a la
+2.6.1, ninguno de ellos de ese uid, o un fichero de estado montado solo, sobre
+el que no se puede renombrar; ver [qué tiene que ser
+escribible](/ghchronicle/es/install/docker/#qué-tiene-que-ser-escribible).
+
+**`the state file ... cannot be read` o `does not parse`, y la ejecución se
+detiene.** El fichero de estado está ahí y esta ejecución no pudo leerlo, o no
+está entero. Una ejecución que escribe en los almacenes no lo toma por uno
+nuevo, lo que olvidaría las relecturas que una migración aún debe y pondría un
+fichero nuevo en su lugar en su primer guardado. Un fichero que dejó root, tras
+un `-migrate -yes` o un relleno lanzado con `sudo`, es la causa habitual:
+devuélveselo con `chown` al usuario con el que corre el colector. Si se aparta
+en su lugar, la siguiente ejecución empieza con uno nuevo, y lo que registraba,
+entre ello una relectura aún debida, se pierde; ver [el fichero de
+estado](/ghchronicle/es/configuration/#state_file).
+
 **`rate limit reserve reached, family skipped`.** Una vez está bien. En cada
 pasada significa que las cadencias son demasiado rápidas para el número de
-repositorios. Alarga `artifacts` y después `actions`; ver
-[coste de una pasada](/ghchronicle/es/api/cost/).
+repositorios. Si el cubo que se queda corto es `core`, alarga `artifacts` y
+después `actions`; si es `graphql`, `issues`, `issueevents` y `commits`. Ver
+[qué crece con la actividad, no con el
+tamaño](/ghchronicle/es/api/cost/#qué-crece-con-la-actividad-no-con-el-tamaño).
+
+**`refill owed: a store a migration cleared does not hold that history yet`.**
+Una migración despejó la medida que se nombra en ese almacén y volver a leer su
+historial de GitHub no terminó: se paró la ejecución, un almacén rechazó una
+escritura o GitHub no respondió. Ahora el almacén parece uno que nunca guardó
+la forma antigua, así que solo lo sabe el fichero de estado. Bajo
+`migrate: warn` un arranque lo dice y hace su pasada; `-migrate -yes`, que la
+línea nombra, lo vuelve a leer desde donde se paró, y también cualquier
+arranque bajo `migrate: auto`. Ver [volver a leer el
+historial](/ghchronicle/es/install/upgrading/#volver-a-leer-el-historial).
 
 ## Los datos parecen mal
+
+**`reconciled` en `WARN`, con `not_served`.** Tras volver a leer una medida
+despejada, ghchronicle comparó la copia de las filas antiguas con la tabla y
+encontró elementos que GitHub ya no sirve: un repositorio borrado o que ya no
+se cubre, un comentario borrado, una alerta cuya función se apagó. `first`
+nombra unos pocos, y `only_in` es la copia que aún los guarda, hasta que se
+purga: un día después de la migración las de PostgreSQL y Elasticsearch, y
+cuando diga el calendario del servidor la de InfluxDB 3, 72 horas por omisión,
+o nunca en un servidor anterior a la 3.2. Traspasarlos se hace a mano, desde esa copia, mientras está.
 
 **Un número es múltiplo del número de pasadas.** Algo que es una instantánea se
 está sumando en el tiempo. Los referrers, las rutas, las etiquetas y los hitos
@@ -119,20 +270,40 @@ que cuenta issues.
 
 **El almacenamiento de artefactos parece pequeño.** Compara `walked` con `count`
 en `gh_artifact_total`. Cuando no coinciden, el tamaño vivo es un suelo: el
-repositorio tiene más artefactos de los que recorrió el tope de páginas. También
-puede salir más pequeño de lo esperado por una segunda razón: `count` es el
-total de GitHub e incluye los artefactos que ya ha caducado, mientras que el
-tamaño es solo sobre los vivos, que son los que cuenta `live_count`.
+repositorio tiene más artefactos de los que recorrió el tope de páginas, o una
+página del listado falló en esa pasada y la fila se escribió con las páginas
+anteriores. Las filas de antes del 2026-09-25, y GitHub Enterprise Server si
+aún los lista, tienen una segunda razón: `count` es el total de GitHub y ahí
+incluía los artefactos que ya había caducado, mientras que el tamaño es solo
+sobre los vivos, que son los que cuenta `live_count`. Desde ese día github.com
+lista un artefacto solo hasta que lo borra, y `count` cayó a lo que aún guarda.
 
 **Un panel responde con un error de esquema en vez de decir No data.** InfluxDB 3
 crea una columna la primera vez que una fila la trae, así que una consulta que
 nombra una que ninguna fila ha escrito falla al planificarse. Una versión que
 añade un campo le hace eso a una base ya existente hasta que la familia que lo
 escribe hace una pasada: `gh_fork.seconds_to_push` y
-`gh_artifact_total.live_count` son las dos que añade esta versión, que nombran
-los paneles Forks y "Artifact storage counted", y la familia `forks` corre cada
-doce horas. Espera esa pasada, fuerza una con `-once`, o publica los dashboards
-después. Las demás columnas que pueden faltar están en
+`gh_artifact_total.live_count` fueron dos, que nombran los paneles Forks y
+"Artifact storage counted", y la familia `forks` corre cada doce horas.
+`gh_fork.listed`, que nombra cada panel de forks desde la 2.12.0, es la
+excepción: mientras un repositorio con forks no tiene lista de forks en el
+fichero de estado la familia toca enseguida y arranca antes que cualquier otra
+familia lenta que espere su turno, así que la primera pasada tras la
+actualización la escribe. Solo donde algún repositorio recogido tiene todavía un
+fork, eso sí: en una cuenta cuyos forks se borraron todos antes de la 2.12.0 no
+se vuelve a escribir ninguna fila de fork, la columna no llega a existir, y
+InfluxDB 3 y PostgreSQL rechazan los paneles de forks hasta que alguien haga un
+fork de uno de sus repositorios. Una
+versión que añade una medida con la que un panel hace un join le hace lo mismo
+al panel entero, también en PostgreSQL, donde lo que falta es la tabla y no la
+columna: la tabla "Work elsewhere" hace un join con `gh_upstream_repo` para las
+estrellas de cada repositorio, y hasta que la primera pasada de `outbound` de la
+versión nueva la escribe, que es dentro de una hora, los dos almacenes rechazan
+la tabla en vez de dejar vacía su columna Stars. Espera esa pasada o publica
+los dashboards después. Un `-once` no la adelanta: corre solo las familias a
+las que les toca, y a `outbound` no le toca hasta una hora después de su última
+pasada. Las demás columnas que pueden
+faltar están en
 [Columnas que solo existen una vez escritas](/ghchronicle/es/collectors/measurements/#columnas-que-solo-existen-una-vez-escritas).
 
 **La gráfica de tráfico solo llega catorce días atrás.** Eso es una primera
@@ -141,8 +312,8 @@ extiende conforme el colector sigue corriendo. No se puede rellenar: GitHub
 nunca guardó nada más viejo.
 
 **Un panel dice "Query would scan 10000 Parquet files".** InfluxDB 3 Core
-escribe un fichero por partición y por petición de escritura, y no los compacta
-nunca, así que un almacén alimentado por una versión de esta herramienta
+deja un fichero más en una partición por cada instantánea que la reescribe, y
+no los compacta nunca, así que un almacén alimentado por una versión de esta herramienta
 anterior al registro de escrituras guarda sus filas en muchos más ficheros de
 los que necesita. Ensanchar el intervalo del panel no ayuda: el límite cuenta
 los ficheros que abre el planificador, antes de cualquier agregación. Lo que
@@ -172,10 +343,16 @@ ghchronicle -config config.yaml -once        # una pasada en primer plano, y sal
 journalctl -u ghchronicle -f                 # bajo systemd
 ```
 
-`debug` añade tres líneas a eso y nada más: el tamaño del libro de escrituras
-al arrancar, las familias de cuenta saltadas por falta de `targets.user` y las
-entradas que un destino dejó fuera por viejas. No hay registro por petición en
-ningún nivel. Ver [registro](/ghchronicle/es/configuration/logging/).
+`debug` añade esto a eso y nada más: el tamaño del libro de escrituras al
+arrancar, un primer arranque sin fichero de caché, un arranque que vuelve a
+listar jobs porque un almacén no lleva registro, las familias de cuenta
+saltadas por falta de `targets.user`, las entradas que un destino dejó fuera
+por viejas, una pasada solo de tarjeta que deja en paz el fichero de estado,
+cada guardado del fichero de caché, las migraciones que un arranque encuentra
+innecesarias o ya aplicadas, las anotadas o congeladas que el primer arranque
+dijo en `INFO`, y cada copia que apartó una migración y que el fichero de
+estado olvida porque el almacén la purga o la guarda para siempre. No hay
+registro por petición en ningún nivel. Ver [depuración](/ghchronicle/es/configuration/logging/#depuración).
 
 ```yaml
 log:
@@ -184,22 +361,58 @@ log:
 
 Una familia a la que aún no le toca sencillamente no aparece.
 
-<Aside type="tip" title="Borrar el fichero de estado cuesta cuota, y una cosa más">
-  Recuerda siete cosas, y seis de ellas solo cuestan cuota cuando se van: lo que
-  se vuelve a recoger se indexa por medida, etiquetas y marca de tiempo y
-  sobrescribe. La séptima, `last_head`, es el commit desde el que arrancaba cada
-  diff de dependencias, y sin ella la pasada siguiente tiene la fotografía y no
-  el diff. Ver
-  [el fichero de estado](/ghchronicle/es/configuration/#state_file).
+<Aside
+  type="tip"
+  title="Borrar el fichero de estado cuesta cuota, y catorce cosas más"
+>
+  Recuerda veintidós cosas, y ocho de ellas solo cuestan cuota cuando se van: lo
+  que se vuelve a recoger se indexa por medida, etiquetas y marca de tiempo y
+  sobrescribe. `last_head` es el commit desde el que arrancaba cada diff de
+  dependencias, y sin él la pasada siguiente tiene la fotografía y no el diff.
+  `reported` guarda repositorios que solo nombró un hilo de la bandeja que ya no
+  está, y los arreglos cuyo merge se lee en el repositorio cuando se borra el
+  fork del advisory. `commit_head` guarda qué commits se escribieron: sin él se
+  escriben otra vez los de los últimos treinta días, y uno cuya firma haya
+  cambiado tiene una segunda fila, como la tiene uno cuya rama o autor haya
+  cambiado en un almacén aún con la forma anterior a 2.12.0 (Graphite e InfluxDB
+  2 para siempre, cualquier otro hasta que `-migrate -yes` lo reforme). `stores`
+  es lo que el fichero registra de cada almacén, entre ello una relectura que
+  una migración aún debe, y sin él nada vuelve a leer ese historial hasta que lo
+  haga un `-backfill -families`. `open_alerts` guarda las alertas de Dependabot
+  vistas abiertas por última vez: una que GitHub retire mientras falta el
+  fichero no se pregunta nunca por número, y su fila sigue abierta. `repo_ids` y
+  `renames` son el id de cada repositorio y los renombrados encontrados: un
+  repositorio renombrado mientras falta el fichero se lee como uno nuevo con su
+  nombre nuevo, y una entrada de `exclude` que nombra su nombre antiguo deja de
+  excluirlo. `held_runs` son las ejecuciones que esperan aprobación y los fallos
+  que esperan su listado de jobs: una aprobada o cerrada mientras falta el
+  fichero no recibe fila. `fork_lists` guarda los forks listados la última vez
+  de cada repositorio: uno borrado mientras falta el fichero nunca se escribe
+  como desaparecido, y los paneles de forks lo siguen contando. `package_tags`
+  guarda las versiones de contenedor escritas con un tag: una de la que se van
+  todos sus tags, o que se borra, mientras falta el fichero conserva en su fila
+  los tags que llevaba. `accepted_answers` son las respuestas aceptadas en
+  discusiones listadas por última vez: una cuya aceptación se retira mientras
+  falta el fichero, una vez más antigua que los cien comentarios más recientes,
+  sigue siendo respuesta en los almacenes. `account_ids` es el id de cada login
+  configurado: sin él un login que GitHub renombró entretanto impide arrancar en
+  vez de seguirse, y uno que dio a otra cuenta no se detecta. `accounts_seen` es
+  cada otra cuenta que nombraron las filas, por id, y cuesta solo el aviso de un
+  renombrado. `account_renames` son los renombrados de la propia cuenta: sin
+  ellos las filas que tienen los dos logins se quedan hasta quitarlas a mano.
+  Ver [el fichero de estado](/ghchronicle/es/configuration/#state_file). El
+  fichero de caché que hay a su lado cuesta cuota y nada más: ver [la caché que
+  hay a su lado](/ghchronicle/es/configuration/#la-caché-que-hay-a-su-lado).
 </Aside>
 
 ## ¿Por qué Loki descarta entradas?
 
 Busca la línea de depuración que las cuenta. Loki rechaza una entrada que esté
 más atrasada que su ventana de desorden respecto a la entrada más nueva que ya
-hay en ese stream, unas dos horas por omisión, así que el destino deja fuera las
-más viejas en vez de perder el envío entero. Sube `max_age` solo junto al propio
-`out_of_order_time_window` de Loki. Ver [Loki](/ghchronicle/es/sinks/loki/).
+hay en ese stream, la mitad del `max_chunk_age` del ingester y así una hora por
+omisión, así que el destino deja fuera las más viejas en vez de perder el envío
+entero. Sube `max_age` solo junto al propio `max_chunk_age` de Loki. Ver
+[Loki](/ghchronicle/es/sinks/loki/).
 
 ## Publicar el dashboard
 
@@ -327,6 +540,202 @@ Prometheus se raspaba en vez de recibir escrituras, y el fichero del sink SQL
 se va pero las filas que ya cargaste de ahí a una base de verdad las cargaste
 tú.
 
+**Tablas o índices llamados `gh_...-20261001T091004`.** Una migración, una poda
+o la retirada de los duplicados de un repositorio renombrado apartó las filas
+de la tabla con ese nombre, la medida, un guion y el
+instante en UTC: la tabla renombrada de PostgreSQL, el clon de Elasticsearch,
+allí en minúsculas, y el nombre que InfluxDB 3 da a una tabla que borró.
+Ninguno de los paneles que se distribuyen lee ninguna. ghchronicle purga las de
+PostgreSQL y Elasticsearch cuando llevan 24 horas guardadas, e InfluxDB 3 purga
+las suyas con su propio calendario, 72 horas después del borrado por omisión,
+salvo una que borró una versión anterior a la 3.2, que no se purga nunca, ni
+siquiera después de actualizar (ver [antes de la 3.2 la copia se
+queda](/ghchronicle/es/sinks/influxdb/#antes-de-la-32-la-copia-se-queda));
+`-migrate` las lista bajo su almacén como `kept aside`, preguntándole al
+almacén, así que también lista una copia que el fichero de estado no nombra.
+`-uninstall data` quita
+las de PostgreSQL y Elasticsearch con todo lo demás, y deja fuera las de
+InfluxDB 3 con una nota que dice cuáles se quedan, porque el servidor rechaza el
+borrado de una tabla que ya ha borrado, o, antes de la 3.2, la renombra otra
+vez.
+
+## Tras una actualización
+
+**`migration pending`, en cada arranque.** Un almacén guarda filas de una medida
+con una forma que esta versión ya no escribe, y este arranque no lo puso al
+día. `not_applied` dice por qué: `migrate: warn`, o un motivo por el que el
+cambio necesita la palabra de alguien, como un InfluxDB 2, cuya única vía es un
+borrado definitivo, un fichero SQL, un Graphite o un Telegraf, donde ghchronicle
+no aparta nada, filas de cuentas que esta configuración no recoge, filas que
+volver a leer no traería de vuelta, o filas cuyas cuentas o repositorios no se
+pudieron leer, lo que un InfluxDB 3 Core que pasa de su límite de ficheros por
+consulta se niega a decir; o una ejecución de una sola vez sobre un fichero de
+estado nuevo, cada ejecución de la Action sin uno restaurado, que no aplica
+nada por su cuenta. `plan` y `apply` son las dos órdenes, y `first`, en el
+servicio, dice que lo pares antes de la segunda. Se dice en cada arranque hasta
+que el almacén se pone al día: mira
+[Migraciones](/ghchronicle/es/install/upgrading/#migraciones).
+
+**`applying a migration before the first sweep`.** No es un error. Con
+`migrate: auto` el arranque encontró un cambio que puede aplicar sin perder
+nada, y lo está aplicando: `found` es lo que guarda el almacén, `action` adónde
+van las filas antiguas, y `refill` lo que se vuelve a leer de GitHub. Sale una
+vez por almacén y cambio, seguido de `refill starting`, `refill complete` y
+`reconciled`, y luego la primera pasada.
+
+**`migration noted: nothing is changed` o `migration frozen`.** Tampoco son
+errores. Una nota es un cambio que nada puede arreglar, como las filas de
+`gh_actions_cache_entry` fechadas antes de la 2.6.0, y una medida congelada es
+una que ya no escribe nada de lo que corre esta configuración. Cada una se dice
+una vez en `INFO` y después en `DEBUG`.
+
+**`migration check failed: the store did not answer`.** Al arrancar se preguntó
+al almacén si guarda una forma antigua, y lo rechazó o no respondió en 30
+segundos. No se anotó nada ni cambió nada; la pasada sigue, y el siguiente
+arranque vuelve a preguntar.
+
+**`migration failed`.** El almacén rechazó lo que aplicar le pidió, y el cambio
+sigue pendiente; los demás almacenes siguieron adelante. `err` dice por qué, y
+el motivo habitual es una credencial que puede escribir y no borrar: el token de
+InfluxDB 3 tiene que poder borrar una tabla, y el error lleva el mismo borrado
+como un `curl` para ejecutarlo a mano; el usuario de PostgreSQL tiene que ser
+dueño de la tabla, como lo es cuando la creó su propio destino; una clave de
+Elasticsearch necesita `manage` y `delete_index` sobre los índices de su
+prefijo. PostgreSQL además se rinde tras tres esperas de 5 segundos cada una
+detrás de una consulta que tiene la tabla, y una consulta larga de Grafana
+puede serlo. Ejecuta la misma orden otra vez cuando esté arreglada la causa: lo
+aplicado queda anotado y no se hace dos veces.
+
+**`refill did not finish, and is still owed`.** Volver a leer lo despejado se
+detuvo: se paró la ejecución, un almacén rechazó una escritura o GitHub no
+respondió. `resume` dice cómo seguir. El recorrido guarda su punto de control
+junto al fichero de estado, `<nombre>-refill.json`, y `refill owed`, en [cosas
+que sí son errores](#cosas-que-sí-son-errores), es lo que dice de él un arranque
+posterior.
+
+**`the store may have been cleared, so the refill stays owed`.** Despejar el
+almacén falló de una manera que no dice si se llevó a cabo: un 502 de un proxy,
+un tiempo agotado, una conexión que se rompió después de que el almacén hiciera
+lo que se le pidió. La relectura se anotó como debida antes de tocar el almacén
+y sigue debiéndose, así que el historial se vuelve a leer ocurriera o no el
+despeje; el cambio se vuelve a preguntar en el siguiente arranque. Como mucho
+eso lee el historial una vez para nada.
+
+**`the state file records a refill owed to ... where it no longer points`.**
+Una migración despejó un almacén, la relectura no terminó, y el destino apunta
+ahora a otro almacén. El registro se conserva, y la relectura se lee la próxima
+vez que el destino apunte allí; hasta entonces nada la lee. `-migrate` la
+muestra bajo el almacén como `owed there`.
+
+**`not reconciled: the copy and the table could not be compared`.** El
+historial se volvió a leer, y la copia de las filas antiguas no se pudo leer, o
+era una que InfluxDB 3 ya había purgado por su cuenta. Lo que volvió está en la
+tabla; solo falta la lista de lo que GitHub ya no sirve, y mientras la copia
+siga ahí se puede leer a mano.
+
+**`refill still owed: what GitHub no longer serves was not carried over from the
+copy`.** Una migración que traslada filas, las alertas de Dependabot de la
+2.9.0, volvió a leer el historial y no pudo leer las filas de la copia o
+escribirlas. La relectura sigue pendiente y la copia se conserva, pasado su día,
+así que el siguiente arranque o `-migrate -yes` la vuelve a leer y traslada lo
+que aún falta, y `-migrate -yes` sale con 1 hasta entonces. El `err` dice cuál
+de las dos cosas falló.
+
+**`set-aside copy not purged` o `set-aside copies not listed`.** Un día después
+de que una migración la apartara, ghchronicle no pudo quitar la copia de
+PostgreSQL ni borrar el clon de Elasticsearch, o no pudo preguntar al almacén
+qué copias guarda. Lo vuelve a intentar tras cada pasada y en cada arranque, también con un
+almacén que no respondió, porque el fichero de estado registra que no lo hizo;
+`aside` nombra la copia, que también se puede quitar a mano. InfluxDB 3 purga
+las suyas con su propio calendario, o, antes de la 3.2, nunca.
+
+**`the cache file still claims what the cleared store held`.** Una migración no
+pudo reescribir el fichero de caché para olvidar los rechazos, y las ejecuciones
+de workflow ya escritas, de las familias que vuelve a leer, así que esas
+familias pueden seguir saltándose lo que el almacén despejado ya no guarda. Con
+el servicio parado, borrar `<nombre>-cache.bin` cuesta una pasada a precio
+completo: [la caché que hay a su
+lado](/ghchronicle/es/configuration/#la-caché-que-hay-a-su-lado).
+
+**`-migrate -yes` responde `process N (ghchronicle ..., service, since ...)
+holds ...-lock`.** El servicio, u otro `-migrate -yes`, tiene el fichero de
+estado, y no se cambió nada. Páralo, o deja que termine, y ejecuta la orden otra
+vez. En Docker, N es el proceso con el número que le da el contenedor del
+propio servicio.
+
+**`waiting for the process holding the state file to finish`.** El servicio se
+arrancó mientras `-migrate -yes` corría sobre el mismo fichero de estado.
+Espera a que termine y luego arranca sobre lo que dejó.
+
+**`another ghchronicle service keeps the same state file`.** Se arrancó un
+segundo servicio sobre un fichero de estado que ya tiene uno en marcha, y se
+rechazó, porque dos servicios que guardan un mismo fichero de estado deshacen
+las marcas del otro. Para uno, o da a cada uno su propio `state_file`.
+
+**`the state file cannot be locked, so -migrate -yes cannot tell this service
+is running`.** El servicio no pudo crear ni abrir `<nombre>-lock` junto al
+fichero de estado: el directorio no es escribible, o una ejecución como otro
+usuario, casi siempre root, creó el fichero. El servicio corre sin el candado, y
+entonces `-migrate -yes` se niega a correr, porque nada impediría que el
+servicio arrancara por debajo de él a medias. Ejecútalo con el usuario del
+servicio: [tras una
+actualización](/ghchronicle/es/install/systemd/#tras-una-actualización).
+
+**`waiting for the run holding the write ledger to finish`.** Un `-once` arrancó
+mientras otro `-once` sobre el mismo [registro de
+escrituras](/ghchronicle/es/sinks/#solo-se-escribe-lo-que-ha-cambiado) seguía
+en su pasada, casi siempre un trabajo de cron que se alargó hasta el siguiente
+arranque, un relleno histórico arrancó mientras corría uno, o el servicio
+arrancó mientras corría uno o un relleno. Espera a que termine, y luego empieza
+con las marcas, la caché y el registro que dejó, y corre solo lo que sigue
+pendiente. La línea nombra el proceso al que espera. Un `-once` no espera más
+que la cadencia más corta que corre la configuración: mira la línea siguiente.
+
+**`another run still holds the write ledger, so this run sweeps nothing: the
+next start runs what is due`.** Un `-once` esperó eso, la cadencia más corta
+que corre la configuración, quince minutos con las de serie, y la ejecución
+anterior seguía con el registro. Termina sin hacer la pasada y sale con 0,
+porque lo que toca ahora sigue tocando en el siguiente arranque, y la línea
+nombra a quien lo tiene. Una vez es una ejecución que tardó más que su horario;
+en cada arranque, una ejecución colgada, que es el proceso que hay que mirar.
+
+**`a backfill holds the write ledger, so this run sweeps nothing: the first
+start after it ends runs what is due`.** Un `-once` arrancó mientras corría un
+relleno histórico sobre los mismos ficheros. El relleno escribe a través del
+registro durante horas, así que el `-once` termina en el acto y sale con 0 en
+vez de escribir a su lado, que podría dejar una fila que escribió con el valor
+más nuevo bajo el más viejo del relleno. No se pierde nada: el primer arranque
+tras el relleno lee lo que toque.
+
+**`a ghchronicle service keeps this write ledger, so this run keeps none and
+writes every row it offers`.** Se lanzó un `-once` o un relleno histórico junto
+al servicio sobre los mismos ficheros. El registro es del servicio, que lo
+guarda mientras corre, así que la ejecución escribe cada fila que ofrece, como
+hacían los dos hasta 2.10.0, y no toca el registro. Un valor que leyó justo
+antes de que el servicio escribiera uno más nuevo aún puede llegar después y
+quedarse hasta que vuelva a cambiar: [solo se escribe lo que ha
+cambiado](/ghchronicle/es/sinks/#solo-se-escribe-lo-que-ha-cambiado) dice
+cuándo importa.
+
+**`this store's sink points somewhere other than the state file recorded`.** La
+dirección, el bucket, la base de datos o el prefijo de un destino cambió desde
+el último arranque. Al almacén nuevo no se le ha mandado nada de lo que el
+registro recuerda haber mandado al viejo con el mismo nombre de destino, así que
+se le manda todo, y los jobs de las ejecuciones que recuerda la caché se vuelven
+a listar. Se dice una vez, en el arranque que lo ve.
+
+**`written ... points=0 unchanged=...` en un `-once`.** El registro retuvo lo
+que el almacén ya tiene: desde 2.11.0 un `-once` manda solo lo que cambió desde
+la ejecución anterior, igual que el servicio. Un almacén vaciado desde entonces
+solo recibe lo que cambie después; borra `state-written.bin` junto al fichero de
+estado, o haz una ejecución con `dedupe_file: off`, para mandarlo todo otra vez.
+
+**`the write ledger cannot be locked`.** La ejecución no pudo crear ni abrir
+`state-written.bin.lock` junto al registro, por las mismas razones que el
+candado del fichero de estado. Guarda el registro de todos modos, y nada impide
+que un `-once` lanzado a la vez guarde el suyo encima: ejecútalo con el usuario
+dueño del directorio.
+
 ## El PostgreSQL que conecta
 
 **`could not reach its database`.** El sink conecta en la primera escritura y
@@ -341,9 +750,28 @@ La columna aparece la primera vez que un punto lleva algo para ella.
 **Un campo cambió de tipo y el insert falla.** Una columna se crea con el tipo
 del primer valor visto y no se altera después, así que un campo que era un
 número y ahora es una cadena no tiene dónde ir. Renombra el campo, o tira la
-tabla y deja que la siguiente pasada la declare otra vez.
+tabla, y la siguiente escritura del colector la declara otra vez. No hace falta
+reiniciar: el destino declara una tabla una vez por proceso, y el primer insert
+tras el borrado se rechaza porque la tabla no está, así que el destino olvida
+las tablas de ese lote, las declara de nuevo y reenvía el lote una vez.
 
-**El sink de fichero y este no coinciden.** No pueden: los dos renderizan el
-mismo esquema desde el mismo código, y `cmd/check_postgres` planifica contra él
+**Se rechazan las sentencias de `gh_discussion_comment` del fichero SQL.** Con
+`there is no unique or exclusion constraint matching the ON CONFLICT
+specification`, reproducido en una tabla que creó una versión anterior a la
+2.6.1. Esa tabla conserva `is_answer` en su clave, que la 2.6.1 ya no escribe,
+y el fichero no puede leer la clave de una tabla como hace el destino que
+conecta, así que sus upserts nombran una clave que la tabla no tiene. El resto
+del fichero se carga. `gh_dependabot_alert_item` se rechaza igual en una tabla
+que creó una versión anterior a la 2.9.0, con `severity`, `relationship` y
+`scope` en su clave. `-migrate -yes` escribe en el fichero el borrado de esa
+tabla, antes de las filas que vuelve a leer, así que el fichero reproducido en
+orden carga entero: ver [qué hace aplicarlo en cada
+almacén](/ghchronicle/es/install/upgrading/#qué-hace-aplicarlo-en-cada-almacén).
+A mano, tira la tabla, como describe [la página de
+medidas](/ghchronicle/es/collectors/measurements/#cómo-leer-las-tablas), y
+vuelve a llenarla con un relleno histórico.
+
+**El sink de fichero y este no coinciden.** Salvo por la clave de arriba, no
+pueden: los dos renderizan el mismo esquema desde el mismo código, y `cmd/check_postgres` planifica contra él
 cada consulta de panel. Si las tablas difieren, una se cargó desde una versión
 anterior.

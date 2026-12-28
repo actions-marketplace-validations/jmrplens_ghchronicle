@@ -103,8 +103,8 @@ func TestIssueEventsRecordTheTransitions(t *testing.T) {
 	}
 	// GraphQL names an app without the [bot] suffix the list writes, and
 	// the tag is the list's.
-	if labeled.Tags["actor"] != "dependabot[bot]" {
-		t.Errorf("actor = %q, want the login as /issues/events writes it", labeled.Tags["actor"])
+	if labeled.Fields["actor_login"] != "dependabot[bot]" {
+		t.Errorf("actor = %q, want the login as /issues/events writes it", labeled.Fields["actor_login"])
 	}
 	if fieldInt(t, labeled, "number") != 41 {
 		t.Errorf("number = %v, and it is a field: an issue number is not a series", labeled.Fields["number"])
@@ -140,7 +140,7 @@ func TestIssueEventsRecordTheTransitions(t *testing.T) {
 func checkReviewRequestTags(t *testing.T, points []sink.Point) {
 	t.Helper()
 	req := find(t, points, "gh_issue_event", map[string]string{"event": "review_requested"})
-	if req.Tags["requested_reviewer"] != "octocat" || req.Tags["review_requester"] != "dependabot[bot]" {
+	if req.Fields["requested_reviewer_login"] != "octocat" || req.Fields["review_requester_login"] != "dependabot[bot]" {
 		t.Errorf("review_requested = %v", req.Tags)
 	}
 	// Both are tags, so like label and milestone they are written on every
@@ -148,12 +148,12 @@ func checkReviewRequestTags(t *testing.T, points []sink.Point) {
 	// gh_issue_event two Graphite path depths, and that bug has been fixed
 	// here once already.
 	for _, p := range points {
-		if p.Tags["requested_reviewer"] == "" || p.Tags["review_requester"] == "" {
+		if p.Fields["requested_reviewer_login"] == nil || p.Fields["review_requester_login"] == nil {
 			t.Errorf("%s event has no reviewer fallback: %v", p.Tags["event"], p.Tags)
 		}
 	}
 	other := find(t, points, "gh_issue_event", map[string]string{"event": "reopened"})
-	if other.Tags["requested_reviewer"] != noneTag || other.Tags["review_requester"] != noneTag {
+	if other.Fields["requested_reviewer_login"] != noneTag || other.Fields["review_requester_login"] != noneTag {
 		t.Errorf("an event that is not a review request = %v", other.Tags)
 	}
 }
@@ -247,7 +247,7 @@ func TestIssueEventsFallBackWhenTheActorIsGone(t *testing.T) {
 	if len(points) != 1 {
 		t.Fatalf("got %d points", len(points))
 	}
-	if points[0].Tags["actor"] != noneTag || points[0].Tags["bot"] != "false" {
+	if points[0].Fields["actor_login"] != noneTag || points[0].Tags["bot"] != "false" {
 		t.Errorf("an event with no actor = %v", points[0].Tags)
 	}
 }
@@ -424,22 +424,20 @@ func headRoute(f *fixtureServer) {
 func TestDependenciesAggregateRatherThanListing(t *testing.T) {
 	t.Parallel()
 	f := newFixtureServer(t)
-	f.handle("/repos/octocat/hello-world/dependency-graph/sbom", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"sbom": map[string]any{"packages": []any{
-			map[string]any{
-				"name": "left-pad", "licenseConcluded": "MIT",
-				"externalRefs": []any{map[string]any{"referenceLocator": "pkg:npm/left-pad@1.3.0"}},
-			},
-			map[string]any{
-				"name": "qs", "licenseConcluded": "BSD-3-Clause",
-				"externalRefs": []any{map[string]any{"referenceLocator": "pkg:npm/qs@6.15.3"}},
-			},
-			map[string]any{
-				"name": "actions/checkout", "licenseConcluded": "NOASSERTION",
-				"externalRefs": []any{map[string]any{"referenceLocator": "pkg:githubactions/actions/checkout@v7"}},
-			},
-		}}})
-	})
+	sbomRoutes(f, 0,
+		map[string]any{
+			"name": "left-pad", "licenseConcluded": "MIT",
+			"externalRefs": []any{map[string]any{"referenceLocator": "pkg:npm/left-pad@1.3.0"}},
+		},
+		map[string]any{
+			"name": "qs", "licenseConcluded": "BSD-3-Clause",
+			"externalRefs": []any{map[string]any{"referenceLocator": "pkg:npm/qs@6.15.3"}},
+		},
+		map[string]any{
+			"name": "actions/checkout", "licenseConcluded": "NOASSERTION",
+			"externalRefs": []any{map[string]any{"referenceLocator": "pkg:githubactions/actions/checkout@v7"}},
+		},
+	)
 	headRoute(f)
 	f.handle("/repos/octocat/hello-world/dependency-graph/compare/base9876...head1234", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode([]map[string]any{
@@ -490,14 +488,12 @@ func TestDependenciesAggregateRatherThanListing(t *testing.T) {
 func TestDependenciesSkipTheSBOMWhenTheHeadDidNotMove(t *testing.T) {
 	t.Parallel()
 	f := newFixtureServer(t)
-	f.handle("/repos/octocat/hello-world/dependency-graph/sbom", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"sbom": map[string]any{"packages": []any{
-			map[string]any{
-				"name": "left-pad", "licenseConcluded": "MIT",
-				"externalRefs": []any{map[string]any{"referenceLocator": "pkg:npm/left-pad@1.3.0"}},
-			},
-		}}})
-	})
+	sbomRoutes(f, 0,
+		map[string]any{
+			"name": "left-pad", "licenseConcluded": "MIT",
+			"externalRefs": []any{map[string]any{"referenceLocator": "pkg:npm/left-pad@1.3.0"}},
+		},
+	)
 	headRoute(f)
 
 	// The base is the head the route answers: nothing moved, and the one
@@ -508,7 +504,7 @@ func TestDependenciesSkipTheSBOMWhenTheHeadDidNotMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantNoDependencyChange(t, points, "head1234", "head1234")
-	if n := len(f.calls("/repos/octocat/hello-world/dependency-graph/sbom")); n != 0 {
+	if n := len(f.calls(sbomGenerate)); n != 0 {
 		t.Errorf("%d SBOM reads for a head that did not move, want none", n)
 	}
 	if n := len(f.calls("/repos/octocat/hello-world/dependency-graph/compare/head1234...head1234")); n != 0 {
@@ -524,12 +520,12 @@ func TestDependenciesSkipTheSBOMWhenTheHeadDidNotMove(t *testing.T) {
 		f.handle("/repos/octocat/hello-world/dependency-graph/compare/base9876...head1234", func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode([]map[string]any{})
 		})
-		before := len(f.calls("/repos/octocat/hello-world/dependency-graph/sbom"))
+		before := len(f.calls(sbomGenerate))
 		d := &Dependencies{Base: base, SBOM: true}
 		if _, collectErr := d.Collect(ctx(t), f.Client, testRepo, testNow); collectErr != nil {
 			t.Fatalf("base %q: %v", base, collectErr)
 		}
-		if n := len(f.calls("/repos/octocat/hello-world/dependency-graph/sbom")) - before; n != 1 {
+		if n := len(f.calls(sbomGenerate)) - before; n != 1 {
 			t.Errorf("base %q: %d SBOM reads, want the photograph", base, n)
 		}
 	}
@@ -643,17 +639,17 @@ func TestIssueEventsFileTheMentionedUserApart(t *testing.T) {
 		t.Fatalf("got %d points, want 3", len(points))
 	}
 	mention := find(t, points, "gh_issue_event", map[string]string{"event": "mentioned"})
-	if mention.Tags["mentioned"] != "id" || mention.Tags["actor"] != noneTag || mention.Tags["bot"] != "false" {
+	if mention.Fields["mentioned_login"] != "id" || mention.Fields["actor_login"] != noneTag || mention.Tags["bot"] != "false" {
 		t.Errorf("a mention names its subject in its own tag and no actor: %v", mention.Tags)
 	}
 	subscribed := find(t, points, "gh_issue_event", map[string]string{"event": "subscribed"})
-	if subscribed.Tags["mentioned"] != "coderabbitai[bot]" || subscribed.Tags["actor"] != noneTag {
+	if subscribed.Fields["mentioned_login"] != "coderabbitai[bot]" || subscribed.Fields["actor_login"] != noneTag {
 		t.Errorf("a subscription is filed the same way, with the app spelled as REST spells it: %v", subscribed.Tags)
 	}
 	// Every other event carries the tag too, empty, so the measurement keeps
 	// one Graphite depth; and the app that acted is spelled the REST way.
 	closed := find(t, points, "gh_issue_event", map[string]string{"event": "closed"})
-	if closed.Tags["mentioned"] != noneTag || closed.Tags["actor"] != "dependabot[bot]" || closed.Tags["bot"] != "true" {
+	if closed.Fields["mentioned_login"] != noneTag || closed.Fields["actor_login"] != "dependabot[bot]" || closed.Tags["bot"] != "true" {
 		t.Errorf("closed event tags = %v", closed.Tags)
 	}
 }

@@ -14,6 +14,8 @@
 #
 #   influxdb       the sink that keeps the dated history, and the one whose
 #                  column typing this suite exists to pin down
+#   influxdb-floor the oldest InfluxDB 3 Core the InfluxDB dashboard answers
+#                  on, loaded by a sweep of its own and asked every panel
 #   postgres       the target of the SQL sink's DDL and INSERTs, fed by psql
 #   elasticsearch  the _bulk sink, and the dynamic mapping the dashboards
 #                  aggregate on through the .keyword sub-fields
@@ -49,13 +51,13 @@ name: ghchronicle-e2e
 
 services:
   # InfluxDB 3 Core. The version is the reason this suite exists: 3.x is what
-  # fixes a column as a tag or a field on first sight, and 3.11.2 is the
-  # newest Core release at the time of writing. The object store is memory
+  # fixes a column as a tag or a field on first sight, and 3.12.3 is the
+  # newest Core release on 2026-12-15. The object store is memory
   # because nothing here outlives the run and Core's one-Parquet-file-per-write
   # behavior has no reason to touch a disk. --without-auth removes the token
   # dance; the sink still sends one and the server ignores it.
   influxdb:
-    image: influxdb:3.11.2-core
+    image: influxdb:3.12.3-core
     command:
       - influxdb3
       - serve
@@ -73,11 +75,44 @@ services:
       retries: 60
       start_period: 5s
 
+  # InfluxDB 3 Core 3.4.0, the oldest release the InfluxDB dashboard answers
+  # on: its run panels read gh_workflow_run through a union by name, which
+  # gives a table that holds no jobless the column, and 3.0.0 to 3.3.0 refuse
+  # one at planning ("UNION ALL BY NAME not implemented"). Nothing writes to it
+  # but influxdb_floor_test.go, which holds every panel to it.
+  influxdb-floor:
+    image: influxdb:3.4.0-core
+    command:
+      - influxdb3
+      - serve
+      - --node-id=e2e-floor
+      - --object-store=memory
+      - --http-bind=0.0.0.0:8181
+      - --without-auth
+    ports:
+      - "127.0.0.1:49200-49299:8181"
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8181/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+      start_period: 5s
+
   # PostgreSQL for the SQL sink. The sink writes statements rather than
   # speaking the wire protocol, so a test pipes its file through psql inside
   # this container; the harness has a helper for it.
+  #
+  # The Debian image and not the Alpine one, for its collation. Both create the
+  # database as en_US.utf8, but musl orders text by its bytes whatever the
+  # locale is called, which is InfluxDB's order, while glibc orders it
+  # linguistically, setting case and punctuation aside on the first pass, as
+  # any PostgreSQL on glibc under such a locale does. Against Alpine the
+  # dashboards agreed with InfluxDB by accident: on this image three panels
+  # drew their rows in another order until the PostgreSQL dashboard compared
+  # text by its bytes (measured 2026-09-29).
   postgres:
-    image: postgres:18.6-alpine
+    image: postgres:19.0
     environment:
       POSTGRES_USER: ghchronicle
       POSTGRES_PASSWORD: ghchronicle
@@ -106,7 +141,7 @@ services:
   # a nearly full runner disk cannot flip the indices to read-only mid-suite
   # and turn a mapping question into a disk question.
   elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.3
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.6.0
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
@@ -167,7 +202,7 @@ services:
   # exporter is. The harness reports that as ErrExporterUnreachable rather than
   # as a failure of the sink.
   prometheus:
-    image: prom/prometheus:v3.14.0
+    image: prom/prometheus:v3.17.0
     user: "0:0"
     command:
       - --config.file=/etc/prometheus/prometheus.yml
@@ -193,7 +228,7 @@ services:
   # compose can run: the harness polls /ready from the host instead, which is
   # the gate that actually matters. Same for otelcol below.
   loki:
-    image: grafana/loki:3.7.7
+    image: grafana/loki:3.7.11
     command: ["-config.file=/etc/loki/local-config.yaml"]
     volumes:
       - ./config/loki.yaml:/etc/loki/local-config.yaml:ro
@@ -207,7 +242,7 @@ services:
   # a test can assert the data points rather than a rendering of them. It runs
   # as root to write that file into a host directory the test process owns.
   otelcol:
-    image: otel/opentelemetry-collector-contrib:0.160.0
+    image: otel/opentelemetry-collector-contrib:0.167.0
     user: "0:0"
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes:
@@ -222,7 +257,7 @@ services:
   # a file output that keeps every timestamp as given, which is the property
   # the Telegraf sink claims. Root, again, to write into the host directory.
   telegraf:
-    image: telegraf:1.39.3
+    image: telegraf:1.40.4
     # The image's entrypoint drops back to the telegraf user whenever it finds
     # itself running as root, which would undo the user below and leave the
     # file output unable to write into a host directory the test owns. So the
@@ -247,7 +282,7 @@ services:
   # create one. The uids are fixed and the harness exports them, because
   # /api/ds/query addresses a datasource by uid.
   grafana:
-    image: grafana/grafana:13.2.1
+    image: grafana/grafana:13.4.0
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin

@@ -20,6 +20,9 @@ type Store struct {
 	Inputs      []any
 	Requires    []any
 	Variable    map[string]any
+	// Hidden is the variables a store's panels read and a reader never picks:
+	// the Graphite dashboard's bucket variables (see grBin).
+	Hidden []any
 }
 
 // esFind is the Elasticsearch variable query: which field to list the terms
@@ -66,8 +69,8 @@ const storeDescLead = "Every metric GitHub will give about an account, kept with
 // AllStores is every dashboard this generates, in the order the files are
 // written.
 func AllStores() []Store {
-	influxRepos := "SELECT DISTINCT repo FROM gh_repo WHERE time > now() - INTERVAL '7 days'"
-	pgRepos := "SELECT DISTINCT repo FROM gh_repo WHERE time > now() - INTERVAL '7 days' ORDER BY 1"
+	influxRepos := "SELECT DISTINCT repo FROM gh_repo WHERE " + pickerWindow
+	pgRepos := "SELECT DISTINCT repo FROM gh_repo WHERE " + pickerWindow + " ORDER BY 1"
 	promRepos := "label_values(github_repo_stars, repo)"
 	// The repository node of gh_repo: every other node is a wildcard, and the
 	// find query returns the names at the last one.
@@ -156,6 +159,7 @@ func AllStores() []Store {
 			// selected repositories become one brace list in the path.
 			Variable: variable("${DS_GRAPHITE}", grRepos, grRepos,
 				map[string]any{"allValue": "*", "multiFormat": "glob"}),
+			Hidden: grBucketVariables(),
 		},
 		{
 			Name: "elasticsearch", DS: "${DS_ELASTICSEARCH}", UID: "ghchronicle-elasticsearch",

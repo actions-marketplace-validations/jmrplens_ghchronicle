@@ -1,6 +1,6 @@
 # Makefile for ghchronicle. Running `make` with no arguments lists the targets.
 #
-# The project is one binary plus seven development utilities under cmd/, and the
+# The project is one binary plus eleven development utilities under cmd/, and the
 # utilities are most of the reason this file exists: each wants a different
 # combination of positional arguments, a live Grafana, a token or a local
 # PostgreSQL, and reading that back out of the source every time is work nobody
@@ -15,7 +15,7 @@
 	test test-short test-race test-e2e coverage cover-check \
 	coverage-conditions coverage-mutants \
 	test-e2e-docker test-e2e-docker-race e2e-docker-up e2e-docker-down e2e-docker-logs \
-	gallery check-gallery layouts check-layouts \
+	gallery check-gallery layouts check-layouts release-notes check-release-notes \
 	config-options check-config-options config-cases check-config-cases \
 	fmt fmt-check vet tidy lint golangci-lint govulncheck analyze analyze-fix sonar \
 	mdlint mdlint-fix check-doc-links docs check-docs \
@@ -64,8 +64,17 @@ E2E_DOCKER_TAG     := dockere2e
 E2E_DOCKER_PROJECT := ghchronicle-e2e
 E2E_DOCKER_COMPOSE := docker compose -p $(E2E_DOCKER_PROJECT) -f $(E2E_DOCKER_DIR)/docker-compose.yml
 # Bringing nine containers up cold is minutes, not seconds, and Elasticsearch
-# and InfluxDB are most of it.
-E2E_DOCKER_TIMEOUT := 30m
+# and InfluxDB are most of it. 45 minutes since 2.12.0, whose migrations added
+# a dozen tests against the real stores: its suite passed 85 of 93 tests in the
+# 30 it had, on a development machine other containers kept at a load of 10 to
+# 40 (2026-12-15).
+E2E_DOCKER_TIMEOUT := 45m
+# The containerized suite runs without the maintainer's GitHub token, as the
+# release and the scheduled job run it: a test that read GITHUB_TOKEN from the
+# environment passed on the machine that had one and stopped the 2.6.2
+# release, where nothing sets it. The suite talks to a fake GitHub and never
+# needs a real token.
+E2E_DOCKER_ENV := env -u GITHUB_TOKEN -u GH_TOKEN
 # Extra `go test` flags for the containerized suite. Empty for the ordinary
 # run; test-e2e-docker-race sets it to -race.
 E2E_DOCKER_TESTFLAGS ?=
@@ -89,10 +98,10 @@ COVERAGE_COVERPKG := ./cmd/...,./internal/...
 # `make test-race`, so the bound is the same there.
 RACE_TIMEOUT ?= 60m
 
-# markdownlint-cli2 is the release DavidAnson/markdownlint-cli2-action v24.2.0
+# markdownlint-cli2 is the release DavidAnson/markdownlint-cli2-action v25.1.0
 # bundles, so `make mdlint` and the Markdown job in CI are the same linter.
 # Bump the two together.
-MARKDOWNLINT_CLI2_VERSION := 0.23.2
+MARKDOWNLINT_CLI2_VERSION := 0.24.2
 
 # Version from the VERSION file (single source of truth); commit and date from
 # git. Use shell `cat` (portable to GNU Make 3.81 on macOS; `$(file ...)` needs
@@ -110,10 +119,12 @@ LDFLAGS    := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.
 # GOLANGCI_LINT_VERSION is the release CI installs, read back from here by
 # .github/workflows/ci.yml so the version lives in one place. Deliberately not
 # a go.mod `tool` directive: golangci-lint advises against building it from
-# source (slower, and results can vary with the compiling Go). It is the
-# release gitlab-mcp-server runs, because the two repositories share one lint
-# standard and a different linter release is a different standard.
-GOLANGCI_LINT_VERSION := v2.13.1
+# source (slower, and results can vary with the compiling Go). It is meant to
+# be the release gitlab-mcp-server runs, because the two repositories share one
+# lint standard and a different linter release is a different standard. On
+# 2026-12-15 this one moved first, to v2.16.0 (gosec 2.30, errchkjson 0.5),
+# and gitlab-mcp-server, still on v2.15.0, owes the same move.
+GOLANGCI_LINT_VERSION := v2.16.0
 
 # govulncheck is the opposite case: a `tool` directive in go.mod. `go install
 # golang.org/x/vuln/cmd/govulncheck` without @version installs the release
@@ -136,6 +147,7 @@ DS     ?=
 RANGE  ?=
 DUMP   ?=
 SCHEMA ?=
+RELEASE ?=
 BRAND_DIR ?= brand
 
 ##@ General
@@ -237,7 +249,7 @@ test-e2e-docker: ## Run the containerized suite against the real stores
 	$(E2E_DOCKER_COMPOSE) up -d --wait --wait-timeout 600
 	@echo "=== Running the suite ==="
 	@set +e; \
-		go test -count=1 $(E2E_DOCKER_TESTFLAGS) -tags $(E2E_DOCKER_TAG) -timeout $(E2E_DOCKER_TIMEOUT) -v ./$(E2E_DOCKER_DIR)/; \
+		$(E2E_DOCKER_ENV) go test -count=1 $(E2E_DOCKER_TESTFLAGS) -tags $(E2E_DOCKER_TAG) -timeout $(E2E_DOCKER_TIMEOUT) -v ./$(E2E_DOCKER_DIR)/; \
 		echo $$? > $(E2E_DOCKER_DIR)/out/.status
 	@echo "=== Tearing down ==="
 	@status=$$(cat $(E2E_DOCKER_DIR)/out/.status); \
@@ -273,7 +285,7 @@ e2e-docker-up: ## Start the containerized stores and leave them running
 	@$(E2E_DOCKER_COMPOSE) ps
 	@echo
 	@echo "Run the suite against it with:"
-	@echo "  go test -count=1 -tags $(E2E_DOCKER_TAG) -timeout $(E2E_DOCKER_TIMEOUT) -v ./$(E2E_DOCKER_DIR)/"
+	@echo "  $(E2E_DOCKER_ENV) go test -count=1 -tags $(E2E_DOCKER_TAG) -timeout $(E2E_DOCKER_TIMEOUT) -v ./$(E2E_DOCKER_DIR)/"
 
 e2e-docker-down: ## Stop the containerized stores and remove their volumes
 	$(E2E_DOCKER_COMPOSE) down --volumes --remove-orphans
@@ -305,6 +317,17 @@ layouts: ## Regenerate site/src/data/layouts.json from internal/render (cmd/gen_
 check-layouts: ## Fail if the committed layout facts no longer match the registry (offline)
 	@echo "=== site/src/data/layouts.json up to date ==="
 	go run ./cmd/gen_layouts -check
+
+# A release page is a version's summary, .github/release-notes/X.Y.Z.md, and its
+# CHANGELOG.md section, which cmd/release_notes joins into one body. From
+# 2.12.0 on the release workflow refuses a tag without the summary; this finds
+# it missing in the pull request that adds the section rather than at the tag.
+release-notes: ## Print the release page of VERSION, or of RELEASE=X.Y.Z (cmd/release_notes)
+	@go run ./cmd/release_notes -version $(or $(RELEASE),$(VERSION))
+
+check-release-notes: ## Fail if a version from 2.12.0 on lacks its release summary, or its page would be refused (offline)
+	@echo "=== every release from 2.12.0 on has its summary ==="
+	go run ./cmd/release_notes -check
 
 # site/src/data/config-options.json is every setting a configuration file may
 # carry, as the builder on the documentation site offers it: the key, the kind,
@@ -366,7 +389,7 @@ coverage-conditions: ## Report the boolean conditions of PKG never evaluated bot
 
 coverage-mutants: ## Mutation-test PKG with gremlins, INVERT_LOGICAL on (gate: Lived 0, Not covered 0)
 	@test -n "$(PKG)" || { echo "usage: make coverage-mutants PKG=./cmd/gen_dashboards"; exit 2; }
-	go run github.com/go-gremlins/gremlins/cmd/gremlins@v0.6.0 unleash --invert-logical --workers 4 $(GREMLINS_FLAGS) $(PKG)
+	go run github.com/go-gremlins/gremlins/cmd/gremlins@v0.9.0 unleash --invert-logical --workers 4 $(GREMLINS_FLAGS) $(PKG)
 
 ##@ Static analysis
 
@@ -451,14 +474,22 @@ check-docs: ## Fail if docs/ no longer matches the pages it is generated from
 # gofmt with more rules, and golangci-lint's govet runs every analyzer go vet
 # runs and more, so both would repeat a question the linter already answered.
 # check-dashboards, check-gallery, check-layouts, check-config-options,
-# check-config-cases and check-docs are in the list because a dashboard that no
-# longer matches its specification, a card picture that no longer matches the
-# renderer, a layout fact the site states that the registry no longer holds, a
-# configuration setting the builder offers that the binary no longer has, a
-# configuration the builder writes that the round-trip test no longer loads, or
-# a file under docs/ that no longer matches the page it is generated from, is
-# the same kind of defect as a lint finding: something committed that the
-# source no longer produces.
+# check-compose, check-config-cases, check-release-notes and check-docs are in
+# the list because a dashboard that no longer matches its specification, a
+# card picture that no longer matches the renderer, a layout fact the site
+# states that the registry no longer holds, a configuration setting the
+# builder offers that the binary no longer has, a compose file the Docker page
+# offers that the generator no longer writes, a configuration the builder
+# writes that the round-trip test no longer loads, a version whose tag the
+# release workflow would refuse for its missing summary, or a file under docs/
+# that no longer matches the page it is generated from, is the same kind of
+# defect as a lint finding: something committed that the source no longer
+# produces. Each is also a step of CI, all but check-docs in its Generated
+# artifacts job, and a check missing here is one a local run passes and CI
+# then fails, which check-compose was until 2.6.1. shellcheck is here for the
+# same reason. What CI runs that this does not: actionlint and hadolint, which
+# have no target here, the site's own lint, which needs its build first, and
+# go vet under the other GOOS and GOARCH.
 analyze: ## Run the whole static-analysis suite and report every failure at once
 	@analysis_status=0; \
 	run_check() { \
@@ -483,18 +514,21 @@ analyze: ## Run the whole static-analysis suite and report every failure at once
 	echo "Go analysis packages: $(PKGS)"; \
 	echo "Go analysis build tags: $(E2E_DOCKER_TAG)"; \
 	echo ""; \
-	run_check "[1/12] golangci-lint config verify" golangci-lint config verify; \
-	run_check "[2/12] golangci-lint fmt" golangci-lint fmt --diff $(FMT_PATHS); \
-	run_check "[3/12] golangci-lint run" golangci-lint run $(PKGS); \
-	run_check "[4/12] govulncheck" $(MAKE) --no-print-directory govulncheck; \
-	run_check "[5/12] markdownlint" $(MAKE) --no-print-directory mdlint; \
-	run_check "[6/12] documentation local links" $(MAKE) --no-print-directory check-doc-links; \
-	run_check "[7/12] dashboards up to date" $(MAKE) --no-print-directory check-dashboards; \
-	run_check "[8/12] card gallery up to date" $(MAKE) --no-print-directory check-gallery; \
-	run_check "[9/12] layout facts up to date" $(MAKE) --no-print-directory check-layouts; \
-	run_check "[10/12] configuration surface up to date" $(MAKE) --no-print-directory check-config-options; \
-	run_check "[11/12] builder cases up to date" $(MAKE) --no-print-directory check-config-cases; \
-	run_check "[12/12] docs/ up to date" $(MAKE) --no-print-directory check-docs; \
+	run_check "[1/15] golangci-lint config verify" golangci-lint config verify; \
+	run_check "[2/15] golangci-lint fmt" golangci-lint fmt --diff $(FMT_PATHS); \
+	run_check "[3/15] golangci-lint run" golangci-lint run $(PKGS); \
+	run_check "[4/15] govulncheck" $(MAKE) --no-print-directory govulncheck; \
+	run_check "[5/15] markdownlint" $(MAKE) --no-print-directory mdlint; \
+	run_check "[6/15] documentation local links" $(MAKE) --no-print-directory check-doc-links; \
+	run_check "[7/15] dashboards up to date" $(MAKE) --no-print-directory check-dashboards; \
+	run_check "[8/15] card gallery up to date" $(MAKE) --no-print-directory check-gallery; \
+	run_check "[9/15] layout facts up to date" $(MAKE) --no-print-directory check-layouts; \
+	run_check "[10/15] configuration surface up to date" $(MAKE) --no-print-directory check-config-options; \
+	run_check "[11/15] compose files up to date" $(MAKE) --no-print-directory check-compose; \
+	run_check "[12/15] builder cases up to date" $(MAKE) --no-print-directory check-config-cases; \
+	run_check "[13/15] release summaries present" $(MAKE) --no-print-directory check-release-notes; \
+	run_check "[14/15] docs/ up to date" $(MAKE) --no-print-directory check-docs; \
+	run_check "[15/15] shellcheck" $(MAKE) --no-print-directory shellcheck; \
 	echo "============================================================"; \
 	if [ "$$analysis_status" -ne 0 ]; then \
 		echo "Analysis failed. Review the findings above."; \

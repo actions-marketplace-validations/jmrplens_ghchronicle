@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The visual review of 2026-09-12 read the rendered InfluxDB dashboard at
@@ -152,7 +153,9 @@ func TestTableCellsScaleByTheirOwnColumn(t *testing.T) {
 
 // TestCommitsPerWeekKeepsTheWeekTheCollectorStamped: the rows are stamped at
 // the Sunday each week starts on; a seven-day bin aligned to the epoch moved
-// them to the Thursday before and out of a seven-day range.
+// them to the Thursday before and out of a seven-day range. The SQL stores
+// were fixed first, and Graphite and Elasticsearch kept the epoch's weeks
+// until the 2.6.2 review measured every bar there three days early.
 func TestCommitsPerWeekKeepsTheWeekTheCollectorStamped(t *testing.T) {
 	t.Parallel()
 	for _, store := range []string{"influxdb", "postgres"} {
@@ -163,6 +166,28 @@ func TestCommitsPerWeekKeepsTheWeekTheCollectorStamped(t *testing.T) {
 		}
 		if !strings.Contains(sql, "SELECT time, SUM(commits)") {
 			t.Errorf("%s does not sum the repositories at the week's own stamp: %s", store, sql)
+		}
+	}
+	// 1970-01-01 was a Thursday: a bucket counted from it starts on a
+	// Sunday once it is moved three days on.
+	if epoch := time.Unix(0, 0).UTC().AddDate(0, 0, 3).Weekday(); epoch != time.Sunday {
+		t.Fatalf("three days after the epoch is a %s", epoch)
+	}
+	for _, target := range panelTargets(mustPanel(t, rendered(t, "graphite"), "Commits per week")) {
+		expr, _ := target["target"].(string)
+		if strings.Contains(expr, `"7d"`) {
+			t.Errorf("graphite summarizes the weekly rows by seven days counted from the epoch: %s", expr)
+		}
+	}
+	for _, target := range panelTargets(mustPanel(t, rendered(t, "elasticsearch"), "Commits per week")) {
+		buckets, _ := target["bucketAggs"].([]any)
+		for _, raw := range buckets {
+			bucket, _ := raw.(map[string]any)
+			settings, _ := bucket["settings"].(map[string]any)
+			if bucket["type"] == "date_histogram" && (settings["interval"] != "7d" || settings["offset"] != "+3d") {
+				t.Errorf("elasticsearch buckets the weekly rows into weeks that do not start on a Sunday: %v",
+					settings)
+			}
 		}
 	}
 }
@@ -328,7 +353,7 @@ func TestOpenItemsAreReadFromTheirNewestRow(t *testing.T) {
 	panels := rendered(t, "influxdb")
 	for _, title := range []string{"Open the longest", "Open issues the longest"} {
 		sql := sqlOf(t, mustPanel(t, panels, title))
-		if !strings.Contains(sql, "PARTITION BY repo, number ORDER BY time DESC") ||
+		if !strings.Contains(sql, "PARTITION BY full_name, number ORDER BY time DESC") ||
 			!strings.Contains(sql, "x.rn = 1 AND x.state = 'OPEN'") {
 			t.Errorf("%s filters the open rows before taking the newest: %s", title, sql)
 		}
@@ -345,9 +370,14 @@ func TestOpenItemsAreReadFromTheirNewestRow(t *testing.T) {
 			t.Errorf("%s stacks the open count with the events: %s", title, raw)
 		}
 	}
-	promRaw := asJSON(t, mustPanel(t, rendered(t, "prometheus"), "Pull requests over time")["fieldConfig"])
-	if strings.Contains(promRaw, "Open that day") {
-		t.Error("the SQL-only overrides reached the Prometheus dashboard")
+	// The other three stores name the series by the tag's raw value, and draw
+	// it under the SQL's word, so the line holds there too: see
+	// TestEnumSeriesAreDrawnUnderTheSQLWords.
+	for _, store := range []string{"prometheus", "graphite", "elasticsearch"} {
+		raw := asJSON(t, mustPanel(t, rendered(t, store), "Pull requests over time")["fieldConfig"])
+		if !strings.Contains(raw, `"custom.drawStyle","value":"line"`) {
+			t.Errorf("%s stacks the open count with the events: %s", store, raw)
+		}
 	}
 	sql := sqlOf(t, mustPanel(t, panels, "Work elsewhere"))
 	if !strings.Contains(sql, `AS "Opened"`) || !strings.Contains(sql, `time AS "Seen"`) ||
@@ -377,25 +407,67 @@ func TestFirstReviewIsHuman(t *testing.T) {
 }
 
 // TestSuccessRateExcludesTheUndecided: canceled and skipped runs counted as
-// failures put a week at 76.7 in red; over success and failure it is 91.
+// failures put a week at 76.7 in red; over success and failure it is 91. A
+// run that timed out or that GitHub could not start is a failure, as GitHub
+// shows it: until 2.11.0 the rate left production's 350 startup_failure runs
+// of thirty days out of both halves and read 94.3 where it reads 92.1. The
+// conclusions are written out here rather than built from failedRun, so that
+// a conclusion taken out of that list fails.
 func TestSuccessRateExcludesTheUndecided(t *testing.T) {
 	t.Parallel()
 	panels := rendered(t, "influxdb")
 	p := mustPanel(t, panels, ciStats)
 	sql := everySQL(t, p)
-	if !strings.Contains(sql, "conclusion IN ('success', 'failure')") {
-		t.Errorf("the denominator is every run: %s", sql)
+	if !strings.Contains(sql, "conclusion IN ('success', 'failure', 'timed_out', 'startup_failure')"+
+		" AND NOT (conclusion = 'failure' AND jobless IS TRUE)") {
+		t.Errorf("the denominator is every run, leaves a failure out or counts a failure that ran no job: %s", sql)
+	}
+	for store, want := range map[string]string{
+		"graphite":      `github.workflow_run.*.{success,failure,timed_out,startup_failure}.*.*.*.$repo.*.attempt`,
+		"elasticsearch": `conclusion:(success OR failure OR timed_out OR startup_failure) AND NOT (conclusion:failure AND jobless:true)`,
+	} {
+		if got := asJSON(t, mustPanel(t, rendered(t, store), ciStats)["targets"]); !strings.Contains(got, want) {
+			t.Errorf("%s: the success rate is not taken over every failure, want %s in %s", store, want, got)
+		}
 	}
 	if p["type"] != "stat" {
 		t.Errorf("the success rate is a %v, and a gauge four units tall loses its arc on a phone", p["type"])
 	}
-	if !strings.Contains(sql, "conclusion IN ('"+cancelledRun+"', 'skipped')") {
-		t.Errorf("the undecided runs are not counted apart: %s", sql)
+	// Undecided is the runs every other panel leaves out of the failures,
+	// written out here rather than built from decidedNothing, so that a
+	// conclusion added to that list and not to this tile fails. Until 2.11.0
+	// the tile read canceled and skipped alone, and a run stored while it
+	// waited for approval was in no count but Runs, and a failure that ran no
+	// job, a run nobody approved, was a failure.
+	if !strings.Contains(sql, "(conclusion IN ('"+cancelledRun+"', 'skipped', 'action_required', 'neutral', 'stale')"+
+		" OR (conclusion = 'failure' AND jobless IS TRUE))") {
+		t.Errorf("the undecided runs are not the ones that decided nothing: %s", sql)
 	}
 	prom := mustPanel(t, rendered(t, "prometheus"), ciStats)
 	raw := asJSON(t, prom["targets"])
-	if !strings.Contains(raw, `conclusion=~\"success|failure\"`) {
-		t.Errorf("the Prometheus denominator is every run: %s", raw)
+	if !strings.Contains(raw, `conclusion=~\"success|timed_out|startup_failure\",repo=~\"$repo\"}[$__range])`+
+		` or increase(github_workflow_runs_total{conclusion=\"failure\",jobless!=\"true\"`) {
+		t.Errorf("the Prometheus denominator is every run, or counts a failure that ran no job: %s", raw)
+	}
+	for store, want := range map[string]string{
+		"prometheus": `conclusion=~\"` + cancelledRun + `|skipped|action_required|neutral|stale\",repo=~\"$repo\"}[$__range])` +
+			` or increase(github_workflow_runs_total{conclusion=\"failure\",jobless=\"true\"`,
+		"graphite": `.{` + cancelledRun + `,skipped,action_required,neutral,stale}.*.*.*.$repo.*.attempt, ` +
+			`removeBelowValue(github.workflow_run.*.failure.*.*.*.$repo.*.jobless, 1))`,
+		"elasticsearch": `(conclusion:(` + cancelledRun + ` OR skipped OR action_required OR neutral OR stale) OR (conclusion:failure AND jobless:true))`,
+	} {
+		if got := asJSON(t, mustPanel(t, rendered(t, store), ciStats)["targets"]); !strings.Contains(got, want) {
+			t.Errorf("%s does not count the runs that decided nothing as undecided, want %s in %s", store, want, got)
+		}
+	}
+	for _, store := range Names() {
+		d := descriptionOf(mustPanel(t, rendered(t, store), ciStats))
+		if !strings.Contains(d, "waited for approval") || !strings.Contains(d, "a run nobody approved") {
+			t.Errorf("%s does not say a run that waited for approval, or one nobody approved, is undecided: %s", store, d)
+		}
+		if !strings.Contains(d, "a run that timed out or that GitHub could not start, a startup_failure, being a failure") {
+			t.Errorf("%s does not say a run that timed out or could not start is a failure: %s", store, d)
+		}
 	}
 }
 
@@ -436,11 +508,12 @@ func TestSuccessRateIsGreenFromNinety(t *testing.T) {
 }
 
 // TestOpenAlertsOverTimeSumTheNewestPerSeries: a MAX per severity took the
-// largest series and ended at 4 under a tile saying 6.
+// largest series and ended at 4 under a tile saying 6. A series is a
+// repository by its full name, as in the tile.
 func TestOpenAlertsOverTimeSumTheNewestPerSeries(t *testing.T) {
 	t.Parallel()
 	sql := sqlOf(t, mustPanel(t, rendered(t, "influxdb"), "Open alerts over time"))
-	if !strings.Contains(sql, "PARTITION BY $__dateBin(time), repo, severity, ecosystem ORDER BY time DESC") ||
+	if !strings.Contains(sql, "PARTITION BY $__dateBin(time), full_name, severity, ecosystem ORDER BY time DESC") ||
 		!strings.Contains(sql, "SUM(open)") {
 		t.Errorf("the curve takes the largest series rather than the sum of the newest: %s", sql)
 	}
@@ -474,7 +547,7 @@ func TestBarChartsFitTheirBars(t *testing.T) {
 	t.Parallel()
 	panels := rendered(t, "influxdb")
 	for title, n := range map[string]string{
-		"Workflow runs, ever": "10", "Events by repository": "10",
+		lifetimeRunsHeld: "10", "Events by repository": "10",
 		"Dependencies by license": "8", "Stars by repository": "12",
 	} {
 		sql := sqlOf(t, mustPanel(t, panels, title))
@@ -543,7 +616,10 @@ func TestColumnsNoLongerTruncate(t *testing.T) {
 	if sql := sqlOf(t, mustPanel(t, panels, "Workflows")); !strings.Contains(sql, "REPLACE(workflow, '.github/workflows/', '')") {
 		t.Errorf("the workflow column shows the directory: %s", sql)
 	}
-	if sql := sqlOf(t, mustPanel(t, panels, "Ruleset changes")); strings.Contains(sql, "actor_id") || strings.Contains(sql, "version_id") {
+	// The version's id tells one version from another inside the query, and
+	// is never a column of the table.
+	if sql := sqlOf(t, mustPanel(t, panels, "Ruleset changes")); strings.Contains(sql, "actor_id") ||
+		strings.Contains(sql[:strings.Index(sql, " FROM ")], "version_id") {
 		t.Errorf("the changelog carries GitHub's internal ids: %s", sql)
 	}
 	for _, title := range []string{"Branch protection rules", "Deployments by environment"} {
@@ -627,6 +703,9 @@ func TestNewFieldsAreShown(t *testing.T) {
 		"Open the longest":             {`title AS "Title"`, `label_names AS "Labels"`},
 		"Largest merged pull requests": {`title AS "Title"`, `label_names AS "Labels"`, `author_association AS "Association"`},
 		"Time to resolve an alert":     {`summary AS "Advisory"`, `COALESCE(cvss_v4, cvss) AS "CVSS"`, `alert_state AS "Outcome"`},
+		// The stars come from the row stamped at the sweep, never from the
+		// contribution's own row, which is dated when the item closed.
+		"Work elsewhere": {`u.stars AS "Stars"`, `FROM gh_upstream_repo WHERE $__timeFilter(time)) u`},
 	} {
 		sql := sqlOf(t, mustPanel(t, panels, title))
 		for _, c := range cols {
@@ -637,15 +716,25 @@ func TestNewFieldsAreShown(t *testing.T) {
 	}
 }
 
-// TestGroupingNeverSplitsOnTheURL: a repository renamed inside the range has
-// two urls, and a GROUP BY that included it was two rows.
+// TestGroupingNeverSplitsOnTheURL: a repository whose url changed inside the
+// range has two, and a GROUP BY that included it was two rows. Clone
+// amplification takes MAX(url) over its grouping. Every repository, ever
+// takes the url of each repository's newest row, since checking 2.6.0 against
+// GitHub found its MAX() of every column reading counts that had gone down at
+// their peak, and the rows it numbers are partitioned by the full name alone.
+// Neither splits a repository on its url.
 func TestGroupingNeverSplitsOnTheURL(t *testing.T) {
 	t.Parallel()
 	panels := rendered(t, "influxdb")
-	for _, title := range []string{"Every repository, ever", "Clone amplification"} {
+	splits := regexp.MustCompile(`GROUP BY 1, \d|PARTITION BY [^)]*\burl\b`)
+	for title, takes := range map[string]string{
+		"Every repository, ever": `url AS "Link" FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY full_name`,
+		"Clone amplification":    "MAX(url)",
+	} {
 		sql := sqlOf(t, mustPanel(t, panels, title))
-		if !strings.Contains(sql, "MAX(url)") || regexp.MustCompile(`GROUP BY 1, \d`).MatchString(sql) {
-			t.Errorf("%s groups on the url: %s", title, sql)
+		if !strings.Contains(sql, takes) || splits.MatchString(sql) {
+			t.Errorf("%s groups on the url, or does not take it the way that keeps one row "+
+				"per repository (%s): %s", title, takes, sql)
 		}
 	}
 }
@@ -780,29 +869,55 @@ func TestASummedClimbStartsFromZeroRatherThanNull(t *testing.T) {
 	}
 }
 
-// TestTheForkClimbIsTheStatementItWas: the climb was generalised so the star
-// curve could sum a day's count, and the forks, one row per fork, pass
-// COUNT(*) on both sides. The five dashboard files are what a user imports,
-// so the generalisation must not have touched a byte of the fork curve.
-func TestTheForkClimbIsTheStatementItWas(t *testing.T) {
+// TestTheForkClimbCountsTheForksGitHubCounts: the climb was generalised so the
+// star curve could sum a day's count, and the forks pass SUM(forks) on both
+// sides: forks is 1 for a fork GitHub counts, listed and not hidden, and a row
+// folds the forks of one second, so it may count two. Counting rows, the
+// curve counted every fork row ever written, 22 above GitHub's counts over
+// six repositories on 2026-12-14. The
+// five dashboard files are what a user imports, so every byte of the
+// statement is pinned.
+func TestTheForkClimbCountsTheForksGitHubCounts(t *testing.T) {
 	t.Parallel()
+	// The table is read through forksRead in InfluxDB, which gives listed to
+	// a table 2.12.0 has not written to yet, and listed through to_jsonb of
+	// the row in PostgreSQL, for the same reason.
+	pgCounted := "to_jsonb(gh_fork) ->> 'listed' IS NOT NULL"
 	want := map[string]string{
-		"influxdb": `SELECT time, (SELECT COUNT(*) FROM gh_fork WHERE time < $__timeFrom() ` +
-			`AND repo IN (${repo:singlequote})) + SUM(n) OVER (ORDER BY time) AS "Forks" FROM ` +
-			`(SELECT time, SUM(n) AS n FROM (SELECT $__dateBin(time) AS time, COUNT(*) AS n ` +
-			`FROM gh_fork WHERE $__timeFilter(time) AND repo IN (${repo:singlequote}) GROUP BY 1 ` +
+		"influxdb": `SELECT time, (SELECT COALESCE(SUM(forks), 0) FROM ` + forksReadAs + ` WHERE time < $__timeFrom() ` +
+			`AND repo IN (${repo:singlequote}) AND listed IS NOT NULL) + SUM(n) OVER (ORDER BY time) AS "Forks" FROM ` +
+			`(SELECT time, SUM(n) AS n FROM (SELECT $__dateBin(time) AS time, SUM(forks) AS n ` +
+			`FROM ` + forksReadAs + ` WHERE $__timeFilter(time) AND repo IN (${repo:singlequote}) AND listed IS NOT NULL GROUP BY 1 ` +
 			`UNION ALL SELECT $__timeFrom(), 0 UNION ALL SELECT $__timeTo(), 0) a GROUP BY 1) x ` +
 			`ORDER BY time`,
-		"postgres": `SELECT time, (SELECT COUNT(*) FROM gh_fork WHERE time < $__timeFrom() ` +
-			`AND repo IN (${repo:sqlstring})) + SUM(n) OVER (ORDER BY time) AS "Forks" FROM ` +
+		"postgres": `SELECT time, (SELECT COALESCE(SUM(forks), 0) FROM gh_fork WHERE time < $__timeFrom() ` +
+			`AND repo IN (${repo:sqlstring}) AND ` + pgCounted + `) + SUM(n) OVER (ORDER BY time) AS "Forks" FROM ` +
 			`(SELECT time, SUM(n) AS n FROM (SELECT $__timeGroupAlias(time, $__interval), ` +
-			`COUNT(*) AS n FROM gh_fork WHERE $__timeFilter(time) AND repo IN (${repo:sqlstring}) ` +
-			`GROUP BY 1 UNION ALL SELECT $__unixEpochFrom(), 0 UNION ALL SELECT $__unixEpochTo(), 0) ` +
+			`SUM(forks) AS n FROM gh_fork WHERE $__timeFilter(time) AND repo IN (${repo:sqlstring}) AND ` + pgCounted +
+			` GROUP BY 1 UNION ALL SELECT $__unixEpochFrom(), 0 UNION ALL SELECT $__unixEpochTo(), 0) ` +
 			`a GROUP BY 1) x ORDER BY time`,
 	}
 	for store, sql := range want {
 		if got := sqlOf(t, mustPanel(t, rendered(t, store), "Forks over time")); got != sql {
 			t.Errorf("%s: the fork curve changed:\n got %s\nwant %s", store, got, sql)
+		}
+	}
+	// The planning panels count the same forks, in every store that can
+	// filter on a field: the curve adds forks up over the rows that say
+	// whether a fork is listed, and the table lists the rows of a fork
+	// GitHub counts.
+	filters := map[string]map[string]string{
+		"influxdb": {"Forks gained over time": forkCounted, "Forks": forkListed},
+		"postgres": {
+			"Forks gained over time": pgCounted,
+			"Forks":                  "(to_jsonb(gh_fork) ->> 'listed')::boolean AND forks > 0",
+		},
+	}
+	for store, byTitle := range filters {
+		for title, filter := range byTitle {
+			if sql := sqlOf(t, mustPanel(t, rendered(t, store), title)); !strings.Contains(sql, filter) {
+				t.Errorf("%s: %s counts forks GitHub does not: %s", store, title, sql)
+			}
 		}
 	}
 }
@@ -922,8 +1037,9 @@ func TestNoPanelCountsAStarTwice(t *testing.T) {
 // `live_bytes` is the size of the artifacts the walk reached, and the walk
 // stops at five hundred: on the account this was developed against it read
 // 11.5 GB beside a declared 29,361, short by a factor of fifty six, with
-// nothing beside it saying so. `count` is not its denominator either, since
-// GitHub counts the artifacts it has already expired in it. So a panel that
+// nothing beside it saying so. `count` was not its denominator either, since
+// until 2026-09-25 GitHub counted the artifacts it had already expired in it,
+// and GitHub Enterprise Server is not known to have stopped. So a panel that
 // shows the size either shows the counts it is over or says in its
 // description that it is a floor. Both is what the two panels do.
 func TestEveryPanelReadingTheArtifactSizeSaysWhatItIsOver(t *testing.T) {
@@ -1009,6 +1125,33 @@ func TestEveryStoreExcludesTheSentinelTheSameWay(t *testing.T) {
 		}
 		if !strings.Contains(got, tc.want) {
 			t.Errorf("%s: the cost table does not exclude the unattributed charge with %s:\n%s",
+				tc.store, tc.want, got)
+		}
+	}
+	// Languages starred is the second table of names with the sentinel among
+	// them: a star of a repository GitHub detects no language in carries it as
+	// a field since 2.10.0, and every store but Graphite, which cannot draw the
+	// panel, drew it as the fourth bar of production's 98 stars, ten of them.
+	// The SQL stores compared against the empty string, as the cost table once
+	// did. Prometheus takes it away after the grouping, where 2.9.0's series,
+	// which name the language with `language`, carry it under repo_language
+	// too.
+	for _, tc := range []struct {
+		store, want string
+		sql         bool
+	}{
+		{store: "influxdb", want: `repo_language <> '(none)'`, sql: true},
+		{store: "postgres", want: `repo_language <> '(none)'`, sql: true},
+		{store: "elasticsearch", want: `NOT repo_language.keyword:\"(none)\"`},
+		{store: "prometheus", want: `unless on (repo_language) label_replace(vector(1), \"repo_language\", \"(none)\", \"\", \"\")`},
+	} {
+		panel := mustPanel(t, rendered(t, tc.store), "Languages starred")
+		got := asJSON(t, panel["targets"])
+		if tc.sql {
+			got = allSQL(panel)
+		}
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("%s: Languages starred does not exclude the stars of no language with %s:\n%s",
 				tc.store, tc.want, got)
 		}
 	}

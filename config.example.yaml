@@ -1,10 +1,12 @@
 # ghchronicle configuration.
 #
-# Copy to config.yaml and edit. Every ${VAR} is read from the environment at
-# start-up, so this file can be committed while the secrets stay out of it.
+# Copy to config.yaml and edit. A ${VAR} in a credential, an address or a file
+# path is read from the environment at start-up, so this file can be committed
+# while the secrets stay out of it, and a file path may start with ~ for the
+# home directory.
 #
 # This file is the inventory: every setting there is, with a comment. The prose
-# that explains them is at https://jmrp.io/docs/ghchronicle/configuration/
+# that explains them is at https://docs.jmrp.io/ghchronicle/configuration/
 
 github:
   # A classic or fine-grained personal access token. Read scopes are enough,
@@ -35,7 +37,12 @@ targets:
   # The account to collect. Its repositories are discovered automatically.
   user: your-github-login
 
-  # Organisations to include as well.
+  # Organisations to include as well: every repository each one lists, a row of
+  # what it says about itself (members, teams, seats, runners), the GitHub Apps
+  # installed on it, its Actions and security policy, its secrets and its bill,
+  # all fuller when the account is one of its owners. Their work no longer
+  # counts as work elsewhere. For an organisation the account only works in,
+  # name its few repositories under repos instead of listing thousands here.
   orgs: []
 
   # Repositories to collect whatever the filters below say. Naming one is the
@@ -46,13 +53,16 @@ targets:
   exclude: []
 
   # Forks and archived repositories are off by default. A fork's traffic is
-  # almost always zero and an archived repository cannot change, so collecting
-  # them spends the rate limit on rows that never move. An archived repository
-  # left out still gets the one row it has, the date it was archived: the
-  # listing a sweep already pays for says which, and one GraphQL query per
-  # totals sweep says when. And a -backfill collects archived repositories in
-  # full whatever this says, because their history never moves again and one
-  # walk is enough.
+  # almost always zero, and an archived repository takes no more work: its
+  # stars, forks and watchers can still move, and those are read anyway, but
+  # nothing else can, so collecting either spends the rate limit on rows that
+  # never move. An archived repository left out still gets two rows from every
+  # totals sweep: gh_repo_archived, dated when it was archived, and
+  # gh_repo_total, its lifetime counts as they stand, stamped at the sweep. The
+  # listing a sweep already pays for says which repositories are archived, and
+  # one GraphQL query per twenty five of them asks the rest. And a -backfill
+  # collects archived repositories in full whatever this says, because their
+  # history never moves again and one walk is enough.
   include_forks: false
   include_archived: false
 
@@ -85,8 +95,9 @@ sinks:
     # which is text meant for a log store.
     # exclude: [gh_job_log]
     # Skip a point whose fields have not changed since the last write. On by
-    # default here and for telegraf, graphite, sql and elasticsearch, because
-    # a store keyed by series and timestamp holds nothing new from a rewrite.
+    # default here and for telegraf, graphite and elasticsearch, and for sql in
+    # the service only, because a store keyed by series and timestamp holds
+    # nothing new from a rewrite.
     # Set it to false to send every point again, which is what a store that
     # has been wiped wants for one run.
     # dedupe: true
@@ -98,8 +109,9 @@ sinks:
     listen: 127.0.0.1:9605
     path: /metrics
     # The first sweep after start-up runs every family, because the exporter
-    # keeps its samples in memory and a restart empties it. Set this to keep
-    # that first sweep on the normal schedule instead, at the cost of a
+    # keeps its samples in memory and a restart empties it; it marks as run
+    # only the families that were due, so the others keep their turn. Set this
+    # to keep that first sweep on the normal schedule instead, at the cost of a
     # dashboard reading zero until each cadence comes round.
     # no_prime: false
 
@@ -123,7 +135,7 @@ sinks:
 
   # The events, not the numbers. A star given, a release published, a workflow
   # failed: each happened once at a known moment, and what you want later is to
-  # read them in order, not to average them. Twenty-two measurements have an
+  # read them in order, not to average them. Twenty-nine measurements have an
   # event rendering; the rest are gauges in disguise and are not sent.
   # loki:
   #   url: http://loki:3100/loki/api/v1/push
@@ -134,10 +146,12 @@ sinks:
   #     job: ghchronicle
   #   # How far behind an entry may be, one hour unless named. Loki refuses
   #   # one that is more than its out-of-order window behind the newest entry
-  #   # in the same stream, about two hours by default, and much of this
-  #   # history is older than that on purpose. What falls outside is left out
-  #   # rather than costing the whole push, which is why the default is an
-  #   # hour and not a day. Raise it only alongside out_of_order_time_window.
+  #   # in the same stream, half of its max_chunk_age and so an hour by
+  #   # default, and much of this history is older than that on purpose. What
+  #   # falls outside is left out rather than costing the whole push, which is
+  #   # why the default is an hour and not a day. Raise it only alongside
+  #   # max_chunk_age. Releases look back the repo cadence on top of it, and
+  #   # external contributions the outbound one.
   #   max_age: 1h
 
   # A rotating file, for a setup that already runs a log shipper. Also the
@@ -162,7 +176,7 @@ sinks:
   # Graphite's plaintext protocol over TCP. Graphite keeps a point at the time
   # it was given, so the dated history goes out as it is. The path is
   # <prefix>.<measurement without gh_>.<tag values in key order>.<field>;
-  # see https://jmrp.io/docs/ghchronicle/sinks/graphite/ for the exact
+  # see https://docs.jmrp.io/ghchronicle/sinks/graphite/ for the exact
   # rules, they are the dashboard's contract.
   # graphite:
   #   addr: graphite:2003
@@ -179,6 +193,9 @@ sinks:
   #   path: /var/lib/ghchronicle/points.sql
   #   max_bytes: 67108864
   #   keep: 5
+  #   # Unset, on for the service and off for a -once, a card or a backfill,
+  #   # whose statements nothing says were loaded; true keeps the ledger in
+  #   # those too.
   #   dedupe: true
 
   # The same tables, written straight into a PostgreSQL that is running. This
@@ -249,53 +266,63 @@ every:
   #   feeds: 10m
 
   # One number for one family, which is the layer that can say anything the
-  # other two cannot. These are the built-in values, so the whole block below
-  # is a reference you can prune rather than a setting you have to keep.
-  families:
-    traffic: 6h       # GitHub's window is 14 days and is rewritten whole each time
-    repo: 1h          # stars, forks, languages, topics, releases
-    stars: 6h         # list walked whole once, then the newest hundred by GraphQL; history's newest page, usually a 304
-    issues: 1h        # pull requests, issues and reviews, per item
-    commits: 1h       # lines changed and signature state, per commit
-    actions: 15m      # the only family with a per-minute rhythm
-    artifacts: 1h
-    activity: 30m     # the repository log, where a force push is recorded
-    analyses: 6h      # code scanning runs, which GitHub prunes
-    security: 1h
-    forks: 12h        # the whole list fits in one page
-    planning: 6h      # labels and milestones
-    stats: 12h        # GitHub recomputes these slowly anyway
-    discussions: 2h
-    account: 12h      # profile, contribution calendar, contribution totals
-    events: 30m       # the feed keeps only the last 300 events, none older than 30 days
-    notifs: 30m       # GitHub keeps inbox notifications for three months unless they are saved
-    billing: 6h
-    profile: 12h      # packages, gists, social accounts
-    outbound: 12h     # stars given, and work in other people's repositories
-    settings: 6h      # webhooks and their deliveries, rulesets, environments, keys
-    branches: 24h     # one row per live branch, and how old its tip is
-    inventory: 24h    # workflow token policy, secret ages, code scanning setup
-    deployments: 1h   # deployments and their outcome, dated when they were created
-    policyfiles: 24h  # SECURITY.md, CODEOWNERS, dependabot.yml, FUNDING.yml
-    rulesets: 24h     # every saved version of every ruleset, dated when it was saved
-    issueevents: 1h   # labelled, closed, reopened: the transitions a state does not keep
-    totals: 12h       # the lifetime counts, asked of GitHub rather than added up here
-    keys: 24h         # the account's SSH and GPG keys, and when they expire
-    achievements: 24h # the profile's badges, read off the public profile page (no API lists them), and how far each is from its next tier
-    ratelimit: 15m    # the collector's own budget, in all fifteen buckets; costs nothing
-    # The tail of every failed job's log. Off by default: it is text rather than
-    # a measurement, it costs a request per failure, and it only makes sense with
-    # a log store attached. The InfluxDB sink excludes it by default.
-    joblogs: 0
-    # Every past year's contribution calendar, one GraphQL point per year, back
-    # to the day the account was created, plus the year so far as a snapshot
-    # marked partial. Off by default; the past years never change and the rows
-    # are idempotent, and a daily cadence is what keeps this year's row current.
-    history: 0
-    # The dependency graph: the licence histogram, and what entered and left
-    # between two commits. Off by default because the SBOM is 1.8 MB per
-    # repository and has its own budget of a hundred a minute.
-    deps: 0
+  # other two cannot. The lines below are the built-in values, each with why
+  # it is that number, and they are commented out so that copying this file
+  # sets none of them: a family nobody names follows the built-in table,
+  # including when a later release changes it. Uncomment a line to change that
+  # family. A configuration copied from an example older than 2.6.1 sets every
+  # one of them, and so keeps the values of the release it was copied from;
+  # deleting those lines is what picks up the current ones.
+  # families:
+  #   traffic: 6h       # GitHub's window is 14 days, rewritten whole, so a missed sweep repairs itself
+  #   repo: 1h          # stars, forks, languages, topics, releases: slow to move, and mostly a free 304
+  #   stars: 1h         # a star lands at any hour; after the one full walk a pass is the newest hundred
+  #   issues: 1h        # pull requests, issues and reviews, read only where one moved in two cadences
+  #   commits: 1h       # lines changed and signature state, read only where a push landed in two cadences
+  #   actions: 15m      # a run is over in minutes, and its queue time is worth watching while it happens
+  #   artifacts: 1h     # they appear with the run that made them and expire on a scale of days
+  #   activity: 15m     # the repository log holds a hundred entries, a day on the busiest repository measured
+  #   analyses: 1h      # code scanning runs, which GitHub prunes and every scanned push adds to
+  #   security: 1h      # an open alert is something to act on today, and the list is short
+  #   advisories: 1h    # reports sent to these repositories: one request each, a free 304 until one moves
+  #   reported: 1h      # reports this account sent elsewhere, found without a list; mostly free 304s
+  #   forks: 12h        # the whole list fits in one page, and a fork is a rare event
+  #   planning: 6h      # labels and milestones, edited by hand a few times a week at most
+  #   stats: 12h        # GitHub recomputes these slowly, so asking more often returns the same numbers
+  #   discussions: 1h   # answered over hours or days, and nothing is asked of a repository without a forum
+  #   account: 1h       # the contribution calendar and the profile's counts move with every contribution
+  #   events: 15m       # one request a pass; the feed keeps the last 300 events, none older than 30 days
+  #   notifs: 15m       # one request a pass, and a thread shows only its latest move
+  #   billing: 1h       # the month in progress moves while continuous integration runs
+  #   orgs: 1h          # members, seats, apps, secrets, policy, edited by hand; unmoved parts answer 304
+  #   profile: 12h      # packages (the organizations' too), gists, social accounts, Copilot tasks
+  #   outbound: 1h      # stars given, work in other people's repositories, answers accepted there
+  #   settings: 6h      # webhooks and their deliveries, rulesets, environments, keys: changed by hand
+  #   branches: 24h     # one row per live branch, and which are stale is a daily question
+  #   inventory: 24h    # workflow token policy, secret ages, code scanning setup, Pages sites: changed by hand
+  #   deployments: 30m  # deployments and their outcome, one GraphQL point per five repositories
+  #   policyfiles: 24h  # SECURITY.md, CODEOWNERS, dependabot.yml, FUNDING.yml move about once a quarter
+  #   rulesets: 24h     # every saved version of every ruleset, edited a few times a year
+  #   issueevents: 1h   # labelled, closed, reopened, read only where an issue or a pull request moved
+  #   totals: 1h        # the lifetime counts, asked of GitHub, which move with every star, merge and push
+  #   keys: 24h         # the account's SSH, SSH signing and GPG keys; what matters is the expiry
+  #   achievements: 1h  # the profile's badges, which no API lists, and how far each is from its next tier
+  #   ratelimit: 15m    # the collector's own budget, in all fifteen buckets; costs nothing
+  #   # The tail of every failed job's log. Off by default: it is text rather
+  #   # than a measurement, it costs a request per failure, and it only makes
+  #   # sense with a log store attached. The InfluxDB sink excludes it by
+  #   # default.
+  #   joblogs: 0
+  #   # Every past year's contribution calendar, one GraphQL point per year,
+  #   # back to the day the account was created, plus the year so far as a
+  #   # snapshot marked partial. Off by default; the past years never change
+  #   # and the rows are idempotent, and a daily cadence is what keeps this
+  #   # year's row current.
+  #   history: 0
+  #   # The dependency graph: the licence histogram, and what entered and left
+  #   # between two commits. Off by default because the SBOM is 1.8 MB per
+  #   # repository and has its own budget of a hundred a minute.
+  #   deps: 0
 
 # How often the sweep loop wakes to ask which families are due. This is the
 # loop's heartbeat and not a cadence: it gives no family an interval and is
@@ -312,18 +339,66 @@ every:
 # only when the API does, however many hours that takes. It applies to a run
 # started with -backfill and to nothing else.
 #
+# A backfill of actions lists every run's jobs too, one request a run. jobs:
+# false reads the runs alone, a hundred a request: how the runs of one second
+# that a release before 2.10.0 kept one row of are read back, without listing
+# every job again. It still lists the jobs of each failed run, writing none,
+# since only that listing says whether the run ran anything.
+#
 # backfill:
 #   since: 2y
+#   jobs: true
+
+# What a run that writes to the stores does, before its first sweep, about a
+# store an earlier release left in a shape this one no longer writes: a
+# measurement whose rows were keyed by a tag that is now a field, so an item
+# read on both sides of the change is two rows. -migrate prints what each
+# configured store holds of it and changes nothing.
+#
+# auto, the default, brings a store along on its own only when nothing can be
+# lost by it: GitHub still serves the whole history, the old rows are set
+# aside for 24 hours rather than deleted (InfluxDB 3, PostgreSQL,
+# Elasticsearch), and every row is this configuration's. It says so at WARN,
+# per store, and reads what it cleared back from GitHub before the first sweep,
+# as it does what an earlier run cleared and did not finish reading. Anything
+# else, and everything under warn, is a warning at every start naming the two
+# commands: -migrate for the plan, and -migrate -yes to apply it, with the
+# service stopped. No value applies the rest on its own.
+#
+# migrate: auto
+
+# Security advisories: the advisories and reported families read the ones of
+# the repositories collected here and the ones this account reported, is
+# credited in or collaborates on anywhere else. An advisory that has not been
+# published (in triage, a draft, or closed without publication) describes a
+# vulnerability under embargo, so by default its row keeps the GHSA, the
+# state, the severity, the scores, the dates and the page, which only its
+# author and the repository's maintainers can open, and leaves out the
+# summary, the CVE, the CWEs and the affected packages; the notifs family
+# writes the title of an advisory's inbox thread, which is its summary, as
+# "(security advisory)". true writes them too.
+#
+# advisories:
+#   unpublished_details: false
 
 # What a sweep remembers between runs: when each family last ran, which
 # repositories have already had their one-off full stargazer walk and which
 # their one whole read of the daily star history, the commit each
-# dependency diff starts from, when each family last read a whole page instead
-# of what changed, where the notification window was cut, and the newest event
-# the feed had. Deleting it makes the next sweep take every one of those from
-# the beginning and pay for it; everything re-collected overwrites what is
-# already stored, except the dependency changes since the head it held, which
-# are read from a range nothing can name once the head is gone.
+# dependency diff starts from, when each family last took the day's read beside
+# what changed, where the notification window was cut, the newest event the
+# feed had, the co-authored pull request count with the day it covers, and the
+# repositories outside this account where an advisory it reported was found.
+# Deleting it makes the next sweep take every one of those from the beginning
+# and pay for it; everything re-collected overwrites what is already stored,
+# except the dependency changes since the head it held, which are read from a
+# range nothing can name once the head is gone, and a repository with a report
+# that only an inbox thread since gone had named.
+#
+# Beside it, as state-cache.bin here, the collector keeps what makes a restart
+# cheap rather than complete: the ETag cache, the workflow runs whose jobs were
+# written, the refusals and the pull request page sizes. It has no setting of
+# its own and follows the state file; deleting it costs one pass of each family
+# at a cold cache's price and loses nothing.
 state_file: /var/lib/ghchronicle/state.json
 
 log:

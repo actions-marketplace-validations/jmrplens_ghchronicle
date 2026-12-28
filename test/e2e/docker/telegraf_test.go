@@ -80,8 +80,11 @@ func telegrafPoints(ctx context.Context, t *testing.T, s *Stack, sweep *pushSwee
 func telegrafWantKeys(t *testing.T, sweep *pushSweep) map[string]sqlStoresPoint {
 	t.Helper()
 	want := map[string]sqlStoresPoint{}
-	for _, p := range pushPoints(t, sweep) {
+	// Telegraf cannot be asked, so it keeps the old shape of every reshape
+	// until -migrate -yes records it applied there.
+	for _, p := range oldShapedPoints(t, sweep) {
 		if esHasUsableField(p) {
+			p = atItsSecond(p)
 			want[influxKeyOf(t, p)] = p
 		}
 	}
@@ -142,7 +145,7 @@ func TestTelegrafKeepsTheDateAndTheTypeOfEachField(t *testing.T) {
 	})
 
 	t.Run("a daily snapshot keeps its own day and its integers", func(t *testing.T) {
-		p := telegrafOne(t, byKey, "gh_traffic", trafficDayAt, map[string]string{"kind": "views"})
+		p := telegrafOne(t, byKey, "gh_traffic", trafficDayAt(), map[string]string{"kind": "views"})
 		// The integer suffix is the point of this one. A count that arrived
 		// as 120 rather than 120i would be a float in every store Telegraf
 		// forwards to, and the difference is invisible until someone sums a
@@ -152,7 +155,7 @@ func TestTelegrafKeepsTheDateAndTheTypeOfEachField(t *testing.T) {
 	})
 
 	t.Run("a run keeps its boolean", func(t *testing.T) {
-		p := telegrafOne(t, byKey, "gh_workflow_run", runFinishedAt, map[string]string{"conclusion": "success"})
+		p := telegrafOne(t, byKey, "gh_workflow_run", runFinishedAt(), map[string]string{"conclusion": "success"})
 		if ok, is := p.fields["success"].(bool); !is || !ok {
 			t.Errorf("success = %#v, want the boolean true", p.fields["success"])
 		}
@@ -160,11 +163,9 @@ func TestTelegrafKeepsTheDateAndTheTypeOfEachField(t *testing.T) {
 	})
 
 	t.Run("a current-state gauge is stamped when the sweep looked", func(t *testing.T) {
-		at := telegrafNewest(t, points, "gh_repo")
-		if at.Before(sweep.Started) || at.After(sweep.Finished) {
-			t.Errorf("the newest gh_repo line is stamped %s, outside the sweep (%s to %s)",
-				at.Format(time.RFC3339Nano), sweep.Started.Format(time.RFC3339),
-				sweep.Finished.Format(time.RFC3339))
+		if at := telegrafNewest(t, points, "gh_repo"); !at.Equal(sweep.Now) {
+			t.Errorf("the newest gh_repo line is stamped %s, not at the sweep's instant %s",
+				at.Format(time.RFC3339Nano), sweep.Now.Format(time.RFC3339))
 		}
 	})
 }

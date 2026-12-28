@@ -48,10 +48,17 @@ func TestElasticsearchAcceptsTheBulkTheSinkWrites(t *testing.T) {
 	t.Run("the cluster refused nothing", func(t *testing.T) {
 		// A bulk request answers 200 even when every item failed, so the sink
 		// reads the verdict per item and reports it. Either of these lines in
-		// the log means documents were lost.
-		for _, complaint := range []string{"sink rejected some lines", "sink write failed"} {
-			if strings.Contains(sweep.Log, complaint) {
-				t.Errorf("the sweep reported %q:\n%s", complaint, tail(sweep.Log))
+		// the log means documents were lost, when it is this sink's: the sweep
+		// writes to six sinks at once, and a Loki refusing every push once
+		// failed this test with the cluster having refused nothing.
+		for line := range strings.SplitSeq(sweep.Log, "\n") {
+			if !strings.Contains(line, "sink=elasticsearch") {
+				continue
+			}
+			for _, complaint := range []string{"sink rejected some lines", "sink write failed"} {
+				if strings.Contains(line, complaint) {
+					t.Errorf("the sweep reported %q:\n%s", complaint, line)
+				}
 			}
 		}
 	})
@@ -77,7 +84,7 @@ func TestElasticsearchKeepsTheDateOfTheEvent(t *testing.T) {
 	esRefresh(ctx, t, s)
 
 	t.Run("a dated event keeps the day it happened", func(t *testing.T) {
-		doc := esOne(ctx, t, s, "gh_star", esTerm("user.keyword", "alice"))
+		doc := esOne(ctx, t, s, "gh_star", esTerm("stargazer.keyword", "alice"))
 		esWantTime(t, doc, starGivenAt)
 		esWantString(t, doc, "full_name", "octocat/hello-world")
 		esWantString(t, doc, "url", "https://github.com/octocat/hello-world/stargazers")
@@ -87,17 +94,28 @@ func TestElasticsearchKeepsTheDateOfTheEvent(t *testing.T) {
 
 	t.Run("a daily snapshot keeps its own day", func(t *testing.T) {
 		doc := esOne(ctx, t, s, "gh_traffic",
-			esTerm("kind.keyword", "views"), esAt(trafficDayAt))
+			esTerm("kind.keyword", "views"), esAt(trafficDayAt()))
 		esWantNumber(t, doc, "count", 120)
 		esWantNumber(t, doc, "uniques", 18)
 	})
 
 	t.Run("a run keeps the moment it finished", func(t *testing.T) {
 		doc := esOne(ctx, t, s, "gh_workflow_run", esTerm("conclusion.keyword", "success"))
-		esWantTime(t, doc, runFinishedAt)
+		esWantTime(t, doc, runFinishedAt())
 		esWantNumber(t, doc, "duration_seconds", 220)
 		if ok, is := doc["success"].(bool); !is || !ok {
 			t.Errorf("success = %#v, want the boolean true", doc["success"])
+		}
+	})
+
+	// The fixture's fork pull request nobody approved, which GitHub expired
+	// after 30 days as a failure that ran no job. The panels ask
+	// jobless:true, which has to be a boolean the query string matches.
+	t.Run("a run nobody approved says it ran no job", func(t *testing.T) {
+		doc := esOne(ctx, t, s, "gh_workflow_run", esTerm("conclusion.keyword", "failure"), esTerm("jobless", "true"))
+		esWantNumber(t, doc, "run_id", 1000163137)
+		if _, lasted := doc["duration_seconds"]; lasted {
+			t.Errorf("the run that ran nothing lasted %v s", doc["duration_seconds"])
 		}
 	})
 
@@ -123,26 +141,25 @@ func TestElasticsearchKeepsTheDateOfTheEvent(t *testing.T) {
 		doc := esNewest(ctx, t, s, "gh_repo")
 		esWantNumber(t, doc, "stars", 80)
 		esWantString(t, doc, "language", "Go")
-		at := esTimeOf(t, doc)
-		if at.Before(sweep.Started) || at.After(sweep.Finished) {
-			t.Errorf("gh_repo is stamped %s, outside the sweep (%s to %s)",
-				at.Format(time.RFC3339Nano), sweep.Started.Format(time.RFC3339),
-				sweep.Finished.Format(time.RFC3339))
+		if at := esTimeOf(t, doc); !at.Equal(sweep.Now) {
+			t.Errorf("gh_repo is stamped %s, not at the sweep's instant %s",
+				at.Format(time.RFC3339Nano), sweep.Now.Format(time.RFC3339))
 		}
 	})
 
 	t.Run("nothing dated was restamped with the sweep's clock", func(t *testing.T) {
 		// The failure this is written against is a store that stamps a
-		// document when it receives it. It would put every one of these
-		// inside the sweep window, and every one of them belongs before it.
+		// document when it receives it. It would put every one of these at or
+		// after the sweep's instant, and every one of them belongs before it.
+		requireTheSuiteDay(t, "the instant documents are counted from")
 		for _, measurement := range []string{"gh_star", "gh_star_day", "gh_traffic", "gh_workflow_run"} {
 			body := map[string]any{"size": 0, "query": map[string]any{
 				"range": map[string]any{"@timestamp": map[string]any{
-					"gte": sweep.Started.Format(time.RFC3339),
+					"gte": sweep.Now.Format(time.RFC3339),
 				}},
 			}}
 			if n := esCount(ctx, t, s, esIndex(s, measurement), body); n != 0 {
-				t.Errorf("%s holds %d documents stamped inside the sweep window", measurement, n)
+				t.Errorf("%s holds %d documents stamped at or after the sweep's instant", measurement, n)
 			}
 		}
 	})
@@ -299,7 +316,12 @@ func esScanCommittedDashboard(ctx context.Context, t *testing.T, s *Stack) {
 // without anyone noticing.
 func esWantThePanelAnswers(ctx context.Context, t *testing.T, s *Stack) {
 	t.Helper()
-	body := map[string]any{"size": 0, "aggs": map[string]any{
+	// The panel's own query names its index, as every panel's does: other
+	// measurements carry a provider too (a secret scanning alert's), and
+	// over the pattern unfiltered they were rows of their own.
+	body := map[string]any{"size": 0, "query": map[string]any{"query_string": map[string]any{
+		"query": "_index:" + esIndex(s, "gh_social_account"),
+	}}, "aggs": map[string]any{
 		"by": map[string]any{
 			"terms": map[string]any{"field": "provider.keyword", "size": 20},
 			"aggs": map[string]any{

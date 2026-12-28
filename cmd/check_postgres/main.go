@@ -81,6 +81,10 @@ var macros = [][2]string{
 	// the plan sees a literal; here it stands for the same thirty days as the
 	// filter above.
 	{"$__timeFrom()", "(now() - interval '30 days')"},
+	// The end of the range, which the two tables of resolved alerts compare
+	// an alert's resolution with: the row is dated when the alert was raised,
+	// so a filter on the row's own time cannot say it was resolved in range.
+	{"$__timeTo()", "now()"},
 	// The two bounds as epoch seconds, which is how the star and fork curves
 	// anchor their first and last bucket: the bucket column is the epoch the
 	// PostgreSQL bucket macro returns, so the anchors are epochs too, and
@@ -94,6 +98,10 @@ var macros = [][2]string{
 	{"$__timeGroupAlias(time, 1h)", `floor(extract(epoch FROM time) / 3600) * 3600 AS "time"`},
 	{"$__timeGroupAlias(time, 5m)", `floor(extract(epoch FROM time) / 300) * 300 AS "time"`},
 	{"${repo:sqlstring}", "'a','b'"},
+	// What the variable's text is when All is selected, which the two
+	// lifetime panels compare against to let the archived repositories the
+	// picker does not list into gh_repo_total. The list above is All too.
+	{"${repo:text}", "All"},
 }
 
 const usage = `usage: check_postgres [--dump <influxdb-datasource-uid>] <schema.json>`
@@ -163,6 +171,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) (int, error) {
 // readSchema turns the dumped InfluxDB schema into the CREATE TABLE statements
 // the SQL sink would have written.
 func readSchema(path string) ([]string, error) {
+	//#nosec G703 -- the path is the schema file named on this development command's own command line
 	raw, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return nil, err
@@ -472,5 +481,6 @@ func dump(ctx context.Context, uid, path string) error {
 	if err != nil {
 		return err
 	}
+	//#nosec G703 -- the path is the file --dump was told to write, on this development command's own command line
 	return os.WriteFile(filepath.Clean(path), body, 0o600)
 }

@@ -1,12 +1,19 @@
 package collect
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jmrplens/ghchronicle/v2/internal/ghapi"
 	"github.com/jmrplens/ghchronicle/v2/internal/sink"
 )
 
@@ -137,8 +144,8 @@ func TestActionsDoesNotListTheJobsOfARunAlreadyWritten(t *testing.T) {
 		}
 		return n
 	}
-	expanded := map[RunKey]struct{}{}
-	sweep := Actions{Jobs: true, Expanded: expanded, Walk: Walk{Pages: 1}}
+	expanded := map[RunKey]time.Time{}
+	sweep := Actions{Jobs: true, Expanded: expanded, Jobless: map[RunKey]bool{}, Walk: Walk{Pages: 1}}
 
 	points, err := sweep.Collect(ctx(t), f.Client, testRepo, testNow)
 	if err != nil {
@@ -184,6 +191,41 @@ func TestActionsDoesNotListTheJobsOfARunAlreadyWritten(t *testing.T) {
 	}
 }
 
+// TestAListedRunIsStampedWithTheSweepThatListedIt: the memory of expanded
+// runs outlives the process now, and what keeps it from growing for ever is
+// the stamp each run carries of the last sweep that listed it. A run the
+// listing still returns is stamped again whether or not its jobs were listed
+// this time; one it no longer returns keeps the stamp it had, which is what
+// ages it out of the file beside the state.
+func TestAListedRunIsStampedWithTheSweepThatListedIt(t *testing.T) {
+	t.Parallel()
+	f := newFixtureServer(t)
+	f.file("/repos/octocat/hello-world/actions/runs", "actions_runs.json")
+	for _, id := range []string{"1000163135", "1000163134", "1000163132"} {
+		f.file("/repos/octocat/hello-world/actions/runs/"+id+"/jobs", "actions_jobs.json")
+	}
+	earlier := testNow.Add(-6 * time.Hour)
+	written := RunKey{ID: 1000163135, Attempt: 1}
+	gone := RunKey{ID: 1, Attempt: 1}
+	expanded := map[RunKey]time.Time{written: earlier, gone: earlier}
+	sweep := Actions{Jobs: true, Expanded: expanded, Walk: Walk{Pages: 1}}
+	if _, err := sweep.Collect(ctx(t), f.Client, testRepo, testNow); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.calls("/repos/octocat/hello-world/actions/runs/1000163135/jobs")); n != 0 {
+		t.Errorf("the run already written had its jobs listed %d times", n)
+	}
+	if got := expanded[written]; !got.Equal(testNow) {
+		t.Errorf("the run listed again is stamped %s, want this sweep's %s", got, testNow)
+	}
+	if got := expanded[RunKey{ID: 1000163134, Attempt: 2}]; !got.Equal(testNow) {
+		t.Errorf("the run expanded now is stamped %s, want this sweep's %s", got, testNow)
+	}
+	if got := expanded[gone]; !got.Equal(earlier) {
+		t.Errorf("a run the listing did not return is stamped %s, want the %s it had", got, earlier)
+	}
+}
+
 // TestASweepThatFailedKeepsTheJobsItHadAlreadyCollected is the collector's
 // half of the defect a real store showed: one 502 on one run's job listing
 // used to cost a repository every run and job the family had already
@@ -197,8 +239,8 @@ func TestASweepThatFailedKeepsTheJobsItHadAlreadyCollected(t *testing.T) {
 	f.file("/repos/octocat/hello-world/actions/runs/1000163135/jobs", "actions_jobs.json")
 	f.status("/repos/octocat/hello-world/actions/runs/1000163134/jobs", http.StatusBadGateway, "boom")
 	f.file("/repos/octocat/hello-world/actions/runs/1000163132/jobs", "actions_jobs.json")
-	expanded := map[RunKey]struct{}{}
-	sweep := Actions{Jobs: true, Expanded: expanded, Walk: Walk{Pages: 1}}
+	expanded := map[RunKey]time.Time{}
+	sweep := Actions{Jobs: true, Expanded: expanded, Jobless: map[RunKey]bool{}, Walk: Walk{Pages: 1}}
 
 	points, err := sweep.Collect(ctx(t), f.Client, testRepo, testNow)
 	if err == nil {
@@ -207,12 +249,27 @@ func TestASweepThatFailedKeepsTheJobsItHadAlreadyCollected(t *testing.T) {
 	if len(only(t, points, "gh_workflow_job")) == 0 {
 		t.Error("the 502 on the second run threw away the jobs of the first")
 	}
-	if _, kept := expanded[RunKey{ID: 1000163135, Attempt: 1}]; !kept || len(expanded) != 1 {
-		t.Errorf("remembered %v, want the one run whose jobs were written", expanded)
+	if _, refused := expanded[RunKey{ID: 1000163134, Attempt: 2}]; refused || len(expanded) != 2 {
+		t.Errorf("remembered %v, want the two runs whose jobs were written and not the one that answered 502", expanded)
+	}
+	// One run that cannot list its jobs loses its jobs and nothing else: every
+	// run keeps its row, and so does the repository's total. The one that
+	// failed is the exception: whether it ran anything only its listing says
+	// (see runPoints), so its row waits for a pass whose listing answers, as a
+	// run whose end is not known does, and it is held until then (see
+	// TestAFailureWhoseListingIsRefusedIsHeldUntilWritten).
+	if n := len(only(t, points, "gh_workflow_run")); n != 2 {
+		t.Errorf("%d runs written beside the failure whose jobs answered 502, want the other 2", n)
+	}
+	if rows := runRows(points, 1000163134); len(rows) != 0 {
+		t.Errorf("the failure whose listing answered 502 was written as %v, before anything said whether it ran", rows)
+	}
+	if n := len(only(t, points, "gh_workflow_run_total")); n != 1 {
+		t.Errorf("%d totals, want the repository's one", n)
 	}
 
-	// Every job listing answers now and the cache totals do not: the two runs
-	// left are expanded, and their rows survive the later failure as well.
+	// Every job listing answers now and the cache totals do not: the run left
+	// is expanded, and its rows survive the later failure as well.
 	f.file("/repos/octocat/hello-world/actions/runs/1000163134/jobs", "actions_jobs.json")
 	f.status("/repos/octocat/hello-world/actions/cache/usage", http.StatusBadGateway, "boom")
 	points, err = sweep.Collect(ctx(t), f.Client, testRepo, testNow)
@@ -235,6 +292,70 @@ func TestASweepThatFailedKeepsTheJobsItHadAlreadyCollected(t *testing.T) {
 	}
 }
 
+// TestActionsStopsAskingForJobsThatKeepBeingRefused: each refusal costs two
+// requests and twenty seconds of GitHub's, so a repository that refuses every
+// run is asked about three, and a failure about the client rather than the run
+// about one. Every run keeps its row either way.
+func TestActionsStopsAskingForJobsThatKeepBeingRefused(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		status int
+		asked  int
+	}{
+		{"each run refused", http.StatusNotImplemented, maxRefusedRuns},
+		{"the token refused", http.StatusUnauthorized, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixtureServer(t)
+			all := make([]runRow, 5)
+			for i := range all {
+				all[i] = runRow{
+					ID: int64(50 - i), RunAttempt: 1, Status: "completed", Conclusion: "success",
+					UpdatedAt: testNow.Add(-time.Duration(i) * time.Hour),
+				}
+				f.status(fmt.Sprintf("/repos/octocat/hello-world/actions/runs/%d/jobs", all[i].ID), tc.status, "no")
+			}
+			points, expanded, err := Actions{Jobs: true}.runPoints(ctx(t), f.Client, testRepo, all, nil, true)
+			if err == nil {
+				t.Error("every job listing was refused and nothing failed")
+			}
+			if len(points) != len(all) || len(expanded) != 0 {
+				t.Errorf("%d rows and %d runs remembered, want %d and none", len(points), len(expanded), len(all))
+			}
+			asked := 0
+			for i := range all {
+				asked += len(f.calls(fmt.Sprintf("/repos/octocat/hello-world/actions/runs/%d/jobs", all[i].ID)))
+			}
+			if asked != tc.asked {
+				t.Errorf("%d job listings asked for, want %d", asked, tc.asked)
+			}
+		})
+	}
+}
+
+// TestARunRefusedBesideASpentBudgetIsNotAboutTheRunAlone: the two arrive as
+// one error, and the cache is only worth asking when neither is the client's.
+func TestARunRefusedBesideASpentBudgetIsNotAboutTheRunAlone(t *testing.T) {
+	t.Parallel()
+	refused := &ghapi.StatusError{Code: http.StatusBadGateway}
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"one run":               {refused, true},
+		"two runs":              {errors.Join(errors.Join(nil, refused), refused), true},
+		"a run and a budget":    {errors.Join(refused, &ghapi.RateLimitedError{}), false},
+		"a run and a cancel":    {errors.Join(refused, context.Canceled), false},
+		"a run and a bad token": {errors.Join(refused, &ghapi.StatusError{Code: http.StatusUnauthorized}), false},
+	} {
+		if got := runAlone(tc.err); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 // TestActionsSkippedRunsDoNotCountAgainstTheCap: the cap bounds what a sweep
 // pays, so a run already written leaves room for one that is not, and a
 // window wider than the cap fills in over sweeps instead of stopping at the
@@ -246,7 +367,7 @@ func TestActionsSkippedRunsDoNotCountAgainstTheCap(t *testing.T) {
 	f.file("/repos/octocat/hello-world/actions/runs/1000163135/jobs", "actions_jobs.json")
 	f.file("/repos/octocat/hello-world/actions/runs/1000163134/jobs", "actions_jobs.json")
 	f.file("/repos/octocat/hello-world/actions/runs/1000163132/jobs", "actions_jobs.json")
-	sweep := Actions{Jobs: true, MaxJobRuns: 1, Expanded: map[RunKey]struct{}{}, Walk: Walk{Pages: 1}}
+	sweep := Actions{Jobs: true, MaxJobRuns: 1, Expanded: map[RunKey]time.Time{}, Jobless: map[RunKey]bool{}, Walk: Walk{Pages: 1}}
 	for _, want := range []string{"1000163135", "1000163134", "1000163132"} {
 		if _, err := sweep.Collect(ctx(t), f.Client, testRepo, testNow); err != nil {
 			t.Fatal(err)
@@ -347,7 +468,7 @@ func checkRunRow(t *testing.T, points []sink.Point) {
 	if fieldInt(t, run, "duration_seconds") != 220 || fieldInt(t, run, "queued_seconds") != 30 || run.Fields["success"] != true {
 		t.Errorf("run fields = %v", run.Fields)
 	}
-	if run.Tags["conclusion"] != "success" || run.Tags["actor"] != "jmrplens" {
+	if run.Tags["conclusion"] != "success" || run.Fields["actor_login"] != "jmrplens" {
 		t.Errorf("run tags = %v", run.Tags)
 	}
 	// A branch is unbounded here: one per pull request and per bump, never
@@ -410,8 +531,8 @@ func checkRunIdentityIsTheWorkflowFile(t *testing.T, points []sink.Point) {
 	if dyn.Fields["name"] != "PR #495" {
 		t.Errorf("the run's own name must survive as a field, got %v", dyn.Fields["name"])
 	}
-	if dyn.Tags["actor"] != "github-advanced-security[bot]" {
-		t.Errorf("dynamic run actor = %q", dyn.Tags["actor"])
+	if dyn.Fields["actor_login"] != "github-advanced-security[bot]" {
+		t.Errorf("dynamic run actor = %q", dyn.Fields["actor_login"])
 	}
 	retry := find(t, points, "gh_workflow_run", map[string]string{"event": "pull_request"})
 	if fieldInt(t, retry, "attempt") != 2 || retry.Fields["success"] != false {
@@ -419,8 +540,8 @@ func checkRunIdentityIsTheWorkflowFile(t *testing.T, points []sink.Point) {
 	}
 	// Dependabot opened it, a human asked for the second attempt: the tag is
 	// who burns the runner, the field says who started it.
-	if retry.Tags["actor"] != "jmrplens" || retry.Fields["initial_actor"] != "dependabot[bot]" {
-		t.Errorf("re-run actor = %q, initial = %v", retry.Tags["actor"], retry.Fields["initial_actor"])
+	if retry.Fields["actor_login"] != "jmrplens" || retry.Fields["initial_actor"] != "dependabot[bot]" {
+		t.Errorf("re-run actor = %q, initial = %v", retry.Fields["actor_login"], retry.Fields["initial_actor"])
 	}
 	// A re-run keeps the run's created_at, so its "queue" would be the
 	// minutes a person took to press the button: measured, 1,747 s on
@@ -615,15 +736,21 @@ func TestActionsMaxJobRunsCapsTheExpansion(t *testing.T) {
 	f.file("/repos/octocat/hello-world/actions/runs", "actions_runs.json")
 	f.file("/repos/octocat/hello-world/actions/runs/1000163135/jobs", "actions_jobs.json")
 	f.file("/repos/octocat/hello-world/actions/runs/1000163134/jobs", "actions_jobs.json")
+	f.file("/repos/octocat/hello-world/actions/runs/1000163132/jobs", "actions_jobs.json")
 	points, err := Actions{Jobs: true, MaxJobRuns: 1, Walk: Walk{Pages: 1}}.Collect(ctx(t), f.Client, testRepo, testNow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(f.calls("/repos/octocat/hello-world/actions/runs/1000163134/jobs")); n != 0 {
-		t.Errorf("second run's jobs fetched %d times with MaxJobRuns 1", n)
+	if n := len(f.calls("/repos/octocat/hello-world/actions/runs/1000163132/jobs")); n != 0 {
+		t.Errorf("the third run's jobs fetched %d times with MaxJobRuns 1", n)
 	}
-	if len(only(t, points, "gh_workflow_job")) != 2 {
-		t.Error("only the first run's jobs should be present")
+	// The second is a failure, which is listed past the cap, since only its
+	// listing says whether it ran anything: see jobsOf.
+	if n := len(f.calls("/repos/octocat/hello-world/actions/runs/1000163134/jobs")); n != 1 {
+		t.Errorf("the failure's jobs fetched %d times past the cap, want once", n)
+	}
+	if n := len(only(t, points, "gh_workflow_run")); n != 3 {
+		t.Errorf("%d runs written, want the 3 completed ones", n)
 	}
 }
 
@@ -647,6 +774,11 @@ func artifactPage(t *testing.T, n, total, firstID int) []byte {
 		row["name"] = fmt.Sprintf("artifact-%d", firstID+i)
 		row["size_in_bytes"] = 1000
 		row["expired"] = i%2 == 1
+		// Newest first, a minute apart, as the listing gives them: the
+		// oldest second of a walk cut short is left out (withoutEdge), and
+		// one second for every row would leave out the whole walk.
+		row["created_at"] = time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC).
+			Add(-time.Duration(firstID+i) * time.Minute).Format(time.RFC3339)
 	})
 	// repeat keeps the envelope's total_count; override it through a small
 	// rewrite so the declared total can exceed what is served.
@@ -680,8 +812,11 @@ func TestArtifactsWalkedVersusCount(t *testing.T) {
 	if n := len(f.calls("/repos/octocat/hello-world/actions/artifacts")); n != 2 {
 		t.Errorf("made %d requests, want the 2 the page cap allows", n)
 	}
-	if len(only(t, points, "gh_artifact")) != 200 {
-		t.Errorf("got %d artifact points, want 200", len(only(t, points, "gh_artifact")))
+	// The cap stopped the walk on a full page, so the oldest second is left
+	// to a deeper read, while walked still counts it.
+	if len(only(t, points, "gh_artifact")) != 199 {
+		t.Errorf("got %d artifact points, want 199, the 200 walked less the oldest second",
+			len(only(t, points, "gh_artifact")))
 	}
 	total := only(t, points, "gh_artifact_total")[0]
 	// The page cap was hit: the declared total and what was walked disagree,
@@ -702,6 +837,106 @@ func TestArtifactsWalkedVersusCount(t *testing.T) {
 
 	if !total.Time.Equal(testNow) {
 		t.Errorf("the total is current state and must be stamped now, got %s", total.Time)
+	}
+}
+
+// flakyArtifacts serves three pages of a declared 250 artifacts, and answers
+// page `failing` with a 502 the first `times` times it is asked.
+func flakyArtifacts(t *testing.T, failing string, times int) *fixtureServer {
+	t.Helper()
+	f := newFixtureServer(t)
+	var mu sync.Mutex
+	failed := 0
+	f.handle("/repos/octocat/hello-world/actions/artifacts", func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		mu.Lock()
+		fail := page == failing && failed < times
+		if fail {
+			failed++
+		}
+		mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"message": "Server Error"}`))
+			return
+		}
+		switch page {
+		case "1":
+			_, _ = w.Write(artifactPage(t, 100, 250, 1000))
+		case "2":
+			_, _ = w.Write(artifactPage(t, 100, 250, 1100))
+		default:
+			_, _ = w.Write(artifactPage(t, 50, 250, 1200))
+		}
+	})
+	return f
+}
+
+// TestArtifactsGetPastAPageTheGatewayGaveUpOnOnce is issue #89 as the
+// collector sees it: the listing of jmrplens/jmrp.io answered page 2 with a
+// 502 on 8 of 27 passes, and each lost the pass its total. One 502 is now
+// asked again, and the walk ends as if it had never happened.
+func TestArtifactsGetPastAPageTheGatewayGaveUpOnOnce(t *testing.T) {
+	t.Parallel()
+	f := flakyArtifacts(t, "2", 1)
+	points, err := Artifacts{}.Collect(ctx(t), f.Client, testRepo, testNow)
+	if err != nil {
+		t.Fatalf("one 502 on page 2 failed the walk: %v", err)
+	}
+	checkPoints(t, points)
+	if n := len(only(t, points, "gh_artifact")); n != 250 {
+		t.Errorf("got %d artifact rows, want every page's 250", n)
+	}
+	total := only(t, points, "gh_artifact_total")[0]
+	if fieldInt(t, total, "count") != 250 || fieldInt(t, total, "walked") != 250 {
+		t.Errorf("total = %v, want count and walked 250", total.Fields)
+	}
+	if n := len(f.calls("/repos/octocat/hello-world/actions/artifacts")); n != 4 {
+		t.Errorf("made %d requests, want three pages and the one retry", n)
+	}
+}
+
+// TestArtifactsKeepATotalFromThePagesBeforeTheOneThatFailed: a page that
+// fails twice still fails the repository, and the pages before it still give
+// the pass its total, with `walked` short of `count` to say it is a floor.
+func TestArtifactsKeepATotalFromThePagesBeforeTheOneThatFailed(t *testing.T) {
+	t.Parallel()
+	f := flakyArtifacts(t, "2", 2)
+	points, err := Artifacts{}.Collect(ctx(t), f.Client, testRepo, testNow)
+	if se, ok := errors.AsType[*ghapi.StatusError](err); !ok || se.Code != http.StatusBadGateway {
+		t.Fatalf("err = %v, want the 502 of page 2", err)
+	}
+	checkPoints(t, points)
+	if n := len(only(t, points, "gh_artifact")); n != 99 {
+		t.Errorf("got %d artifact rows, want page 1's 100 less its oldest second, which page 2 may go on", n)
+	}
+	totals := only(t, points, "gh_artifact_total")
+	if len(totals) != 1 {
+		t.Fatalf("got %d totals, want one from the page that was read", len(totals))
+	}
+	total := totals[0]
+	if fieldInt(t, total, "count") != 250 || fieldInt(t, total, "walked") != 100 {
+		t.Errorf("total = %v, want the declared 250 and the 100 walked", total.Fields)
+	}
+	if fieldInt(t, total, "live_count") != 50 || fieldInt(t, total, "live_bytes") != 50*1000 {
+		t.Errorf("total = %v, want page 1's 50 live artifacts at 1000 bytes", total.Fields)
+	}
+	if !total.Time.Equal(testNow) {
+		t.Errorf("the total is stamped %s, want now", total.Time)
+	}
+}
+
+// TestArtifactsWriteNoTotalWhenPageOneFailed: nothing was read, so there is
+// no count to be a floor of, and zeros would read as every artifact gone.
+func TestArtifactsWriteNoTotalWhenPageOneFailed(t *testing.T) {
+	t.Parallel()
+	f := flakyArtifacts(t, "1", 2)
+	points, err := Artifacts{}.Collect(ctx(t), f.Client, testRepo, testNow)
+	if err == nil {
+		t.Fatal("page 1 answered 502 twice and the walk reported success")
+	}
+	if len(points) != 0 {
+		t.Errorf("wrote %d rows from a listing that answered nothing: %v", len(points), points)
 	}
 }
 
@@ -745,7 +980,11 @@ func TestArtifactsShortPageEndsTheWalk(t *testing.T) {
 		t.Errorf("artifact stamped %s, want created_at %s", live.Time, want)
 	}
 	old := find(t, points, "gh_artifact", map[string]string{"artifact": "binaries"})
-	if old.Fields["live"] != false || old.Fields["head_branch"] != "release/1.2" {
+	// Expired and still listed, which GitHub Enterprise Server may do and
+	// github.com does between an expiry and the deletion: the row says so by
+	// its time and retention_days alone, as the live one does.
+	checkArtifactDemotedTags(t, old)
+	if old.Fields["head_branch"] != "release/1.2" {
 		t.Errorf("expired artifact = %v %v", old.Tags, old.Fields)
 	}
 	if fieldInt(t, old, "retention_days") != 90 {
@@ -758,9 +997,9 @@ func TestArtifactsShortPageEndsTheWalk(t *testing.T) {
 	}
 }
 
-// checkArtifactDemotedTags reads the two values that were tags and are
-// fields, each under a new name so a database holding the old column keeps
-// accepting writes.
+// checkArtifactDemotedTags reads the two values that were tags: the branch,
+// a field under a new name so a database holding the old column keeps
+// accepting writes, and expiry, which is neither since 2.12.0.
 func checkArtifactDemotedTags(t *testing.T, live sink.Point) {
 	t.Helper()
 	// Expiry happens after the row's own date, so as a tag it opened a second
@@ -771,8 +1010,12 @@ func checkArtifactDemotedTags(t *testing.T, live sink.Point) {
 	if hasField(live, "expired") {
 		t.Error("the demoted flag must not reuse the old tag's column name")
 	}
-	if live.Fields["live"] != true {
-		t.Errorf("artifact fields = %v, want live = true", live.Fields)
+	// Nor is it the field live that replaced the tag: true as of the last
+	// read on a row dated at creation, it was retired in 2.12.0, once
+	// github.com stopped listing what it deletes, and the row's time and
+	// retention_days say when GitHub stops holding the file.
+	if hasField(live, "live") {
+		t.Errorf("artifact fields = %v, want no live, retired in 2.12.0", live.Fields)
 	}
 	// One branch per pull request, never reused: the same unbounded value the
 	// run carries, and a field for the same reason.
@@ -815,7 +1058,7 @@ func TestActionsCacheEntriesNameWhatHoldsTheSpace(t *testing.T) {
 
 	entries := only(t, points, "gh_actions_cache_entry")
 	if len(entries) != 2 {
-		t.Fatalf("got %d cache entries, want one per key", len(entries))
+		t.Fatalf("got %d cache rows, want one per cache and ref", len(entries))
 	}
 	// The total says a repository holds twelve gigabytes. Only this says which
 	// key holds them, which is what decides what gets evicted.
@@ -952,6 +1195,144 @@ func TestOnlyAJobThatRanToAnEndHasItsEmptyStepsWithheld(t *testing.T) {
 		// A listed step is GitHub still serving them, whatever the job did.
 		if stepsWithheld(conclusion, 1) {
 			t.Errorf("a job concluded %q that lists a step had its count withheld", conclusion)
+		}
+	}
+}
+
+// runsListing serves a run listing of as many completed runs as finished says,
+// one per instant, and fails the pages fails names.
+func runsListing(t *testing.T, finished []time.Time, fails map[string]int) *fixtureServer {
+	t.Helper()
+	f := newFixtureServer(t)
+	f.handle("/repos/octocat/hello-world/actions/runs", func(w http.ResponseWriter, req *http.Request) {
+		q := req.URL.Query()
+		if code := fails[q.Get("page")]; code != 0 {
+			http.Error(w, "{}", code)
+			return
+		}
+		per, _ := strconv.Atoi(q.Get("per_page"))
+		page, _ := strconv.Atoi(q.Get("page"))
+		rows := []map[string]any{}
+		for i := (page - 1) * per; i < page*per && i < len(finished); i++ {
+			rows = append(rows, map[string]any{
+				"id": i + 1, "run_attempt": 1, "path": "ci.yml", "status": "completed", "conclusion": "success",
+				"created_at": finished[i], "run_started_at": finished[i], "updated_at": finished[i],
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": len(finished), "workflow_runs": rows})
+	})
+	return f
+}
+
+// TestActionsKeepsTheNewestRunsAndDropsTheOldBehindThem: a page of a hundred
+// asked for in order to reach back to the last run must not write the old runs
+// it happens to hold. The newest few are kept however old, as every pass keeps
+// them, and an old run that was run again inside the window is inside it.
+func TestActionsKeepsTheNewestRunsAndDropsTheOldBehindThem(t *testing.T) {
+	t.Parallel()
+	since := testNow.Add(-6 * time.Hour)
+	finished := make([]time.Time, 80)
+	for i := range finished {
+		finished[i] = since.AddDate(0, 0, -40).Add(-time.Duration(i) * time.Hour)
+	}
+	finished[70] = testNow.Add(-time.Hour)
+	for _, tc := range []struct{ older, want int }{{0, 80}, {30, 31}, {75, 75}, {200, 80}} {
+		f := runsListing(t, finished, nil)
+		points, err := Actions{Since: since, Older: tc.older}.Collect(ctx(t), f.Client, testRepo, testNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs := only(t, points, "gh_workflow_run")
+		if len(runs) != tc.want {
+			t.Errorf("older %d: %d runs, want %d", tc.older, len(runs), tc.want)
+		}
+		if !slices.ContainsFunc(runs, func(p sink.Point) bool { return p.Time.Equal(finished[70]) }) {
+			t.Errorf("older %d: the run that was run again is not there", tc.older)
+		}
+	}
+}
+
+// TestActionsKeepsThePagesBeforeTheOneThatFailed: the runs of the pages that
+// were read are written, with their jobs and the repository's total, and the
+// failure says that the listing is what failed.
+func TestActionsKeepsThePagesBeforeTheOneThatFailed(t *testing.T) {
+	t.Parallel()
+	finished := make([]time.Time, 150)
+	for i := range finished {
+		finished[i] = testNow.Add(-time.Duration(i) * time.Minute)
+	}
+	f := runsListing(t, finished, map[string]int{"2": http.StatusBadGateway})
+	points, err := Actions{Walk: Walk{Pages: -1}, Since: testNow.AddDate(0, 0, -1)}.Collect(ctx(t), f.Client, testRepo, testNow)
+	unread, ok := errors.AsType[*RunsUnreadError](err)
+	if !ok || !strings.Contains(unread.Error(), "502") {
+		t.Fatalf("err = %v, want the listing's 502", err)
+	}
+	if runs, totals := len(only(t, points, "gh_workflow_run")), len(only(t, points, "gh_workflow_run_total")); runs != 100 || totals != 1 {
+		t.Errorf("%d runs and %d totals, want page 1's 100 and one", runs, totals)
+	}
+
+	f = runsListing(t, finished, map[string]int{"1": http.StatusBadGateway})
+	points, err = Actions{}.Collect(ctx(t), f.Client, testRepo, testNow)
+	if _, ok = errors.AsType[*RunsUnreadError](err); !ok || len(points) != 0 {
+		t.Errorf("page 1 refused: %d points and %v", len(points), err)
+	}
+}
+
+// TestActionsAsksForNoJobsOnceTheListingLostTheClient: a listing cut short by
+// the token leaves the runs it read, and asks nothing more with that token.
+func TestActionsAsksForNoJobsOnceTheListingLostTheClient(t *testing.T) {
+	t.Parallel()
+	finished := make([]time.Time, 150)
+	for i := range finished {
+		finished[i] = testNow.Add(-time.Duration(i) * time.Minute)
+	}
+	f := runsListing(t, finished, map[string]int{"2": http.StatusUnauthorized})
+	points, err := Actions{Jobs: true, Walk: Walk{Pages: -1}}.Collect(ctx(t), f.Client, testRepo, testNow)
+	if err == nil || len(only(t, points, "gh_workflow_run")) != 100 {
+		t.Errorf("err %v and %d points, want page 1's runs and the 401", err, len(points))
+	}
+	if n := len(f.calls("/repos/octocat/hello-world/actions/runs/1/jobs")) + len(f.calls("/repos/octocat/hello-world/actions/cache/usage")); n != 0 {
+		t.Errorf("%d more requests after the listing was refused", n)
+	}
+}
+
+// TestActionsSaysWhenItNeverAskedForSomeJobs: a run that was asked and refused
+// alone is not one of them, and neither is an old run, which only the newest
+// page of a quiet repository holds.
+func TestActionsSaysWhenItNeverAskedForSomeJobs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		status  int
+		refuses int
+		since   time.Duration
+		want    bool
+	}{
+		{"one run refused, the rest answered", http.StatusNotImplemented, 1, 10 * time.Hour, false},
+		{"three runs refused, two never asked", http.StatusNotImplemented, 3, 10 * time.Hour, true},
+		{"three runs refused, the two behind them old", http.StatusNotImplemented, 3, 150 * time.Minute, false},
+		{"the token refused at the only run since", http.StatusUnauthorized, 1, 30 * time.Minute, true},
+		{"the token refused at an old run", http.StatusUnauthorized, 1, -time.Hour, false},
+	} {
+		f := newFixtureServer(t)
+		all := make([]runRow, 5)
+		for i := range all {
+			all[i] = runRow{
+				ID: int64(50 - i), RunAttempt: 1, Status: "completed", Conclusion: "success",
+				UpdatedAt: testNow.Add(-time.Duration(i) * time.Hour),
+			}
+			if i < tc.refuses {
+				f.status(fmt.Sprintf("/repos/octocat/hello-world/actions/runs/%d/jobs", all[i].ID), tc.status, "no")
+			}
+		}
+		a := Actions{Jobs: true, Since: testNow.Add(-tc.since)}
+		_, _, err := a.runPoints(ctx(t), f.Client, testRepo, all, nil, true)
+		unasked, got := errors.AsType[*JobsUnaskedError](err)
+		if got != tc.want {
+			t.Errorf("%s: %t, want %t (%v)", tc.name, got, tc.want, err)
+		}
+		if got && (!strings.Contains(unasked.Error(), strconv.Itoa(tc.status)) || runAlone(unasked) != (tc.status >= 500)) {
+			t.Errorf("%s: the failure behind it is lost: %v", tc.name, unasked)
 		}
 	}
 }

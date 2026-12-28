@@ -227,7 +227,8 @@ pide es agente o demonio.
 
 El agente es por donde empezar. No necesita `sudo`, y un colector que se para
 mientras el dueño del portátil está fuera de sesión no pierde nada que la
-siguiente pasada no recoja.
+siguiente pasada no recoja. `-setup` escribe uno como este, con las rutas que
+eligió.
 
 ```xml title="~/Library/LaunchAgents/io.jmrp.ghchronicle.plist"
 <?xml version="1.0" encoding="UTF-8"?>
@@ -241,12 +242,9 @@ siguiente pasada no recoja.
     <string>/usr/local/bin/ghchronicle</string>
     <string>-config</string>
     <string>/Users/tu/Library/Application Support/ghchronicle/config.yaml</string>
+    <string>-env-file</string>
+    <string>/Users/tu/Library/Application Support/ghchronicle/ghchronicle.env</string>
   </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>GITHUB_TOKEN</key>
-    <string>github_pat_...</string>
-  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -261,10 +259,15 @@ siguiente pasada no recoja.
 
 <Steps>
 
-1. Protege el fichero antes de que lleve un token, y luego cárgalo.
+1. Escribe el token en el fichero de credenciales, que solo puedas leer tú, y
+   luego carga el agente.
+
+    ```sh title="~/Library/Application Support/ghchronicle/ghchronicle.env"
+    GITHUB_TOKEN=github_pat_...
+    ```
 
     ```sh
-    chmod 600 ~/Library/LaunchAgents/io.jmrp.ghchronicle.plist
+    chmod 600 ~/Library/"Application Support"/ghchronicle/ghchronicle.env
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.jmrp.ghchronicle.plist
     ```
 
@@ -285,13 +288,20 @@ siguiente pasada no recoja.
 
 </Steps>
 
-<Aside type="caution" title="El token queda en la lista de propiedades">
-  Un trabajo de launchd no lee el perfil de tu intérprete, así que
-  `EnvironmentVariables` es donde tiene que ir el token. Ese fichero es
-  entonces el equivalente en macOS del fichero de entorno de systemd, y merece
-  el mismo trato: modo `600`, nunca en un repositorio, y acordarse de él cuando
-  se rote el token. `launchctl setenv` es la alternativa, y es peor: deja el
-  token en todos los procesos de la sesión.
+<Aside type="caution" title="launchd no le da credenciales propias al trabajo">
+  Un trabajo de launchd no lee el perfil de tu intérprete, y launchd no tiene
+  nada como el `EnvironmentFile` de systemd, así que el agente le pasa el
+  fichero al binario con
+  [`-env-file`](/ghchronicle/es/reference/cli/#el-fichero-de-credenciales) y
+  el binario lo lee él mismo. El token también puede ir en el agente, bajo
+  `EnvironmentVariables`; entonces es el agente el fichero que necesita modo
+  `600`, se queda fuera de todo repositorio y hay que acordarse de él cuando
+  se rote el token. `launchctl setenv` es peor que las dos: deja el token en
+  todos los procesos de la sesión. Hasta la 2.8.x el agente que escribía
+  `-setup` nombraba el fichero de credenciales en una variable que nada leía,
+  y arrancaba sin token una y otra vez; la 2.9.0 lee también esa variable, así
+  que un agente así arranca en cuanto se sustituye el binario, y `-setup` otra
+  vez escribe el de arriba, con modo `600`.
 </Aside>
 
 ### O una pasada con temporizador
@@ -304,13 +314,15 @@ va. Sustituye `KeepAlive` por él y añade `-once` a `ProgramArguments`:
   <integer>3600</integer>
 ```
 
-Deja `state_file` en una ruta que sobreviva, en este modo sobre todo: es lo que
-evita que el recorrido completo de estrellas y el relleno año por año del
-calendario de contribuciones vuelvan a ocurrir en cada ejecución.
+Deja `state_file` en una ruta que sobreviva, en este modo sobre todo. Sin él
+cada ejecución recoge todas las familias, diga lo que diga su cadencia, y
+vuelve a recorrer la lista de estrellas, el historial entero de estrellas y las
+pull requests en coautoría; el fichero de caché que hay a su lado es lo que
+deja a una ejecución preguntar a GitHub solo por lo que cambió.
 
 ## Compilarlo desde fuente
 
-Go 1.27.1 o más nuevo es lo que declara el módulo. La compilación fija
+Go 1.27.5 o más nuevo es lo que declara el módulo. La compilación fija
 `CGO_ENABLED=0`, así que las herramientas de línea de órdenes de Xcode no hacen
 falta para ella.
 
@@ -358,10 +370,15 @@ la herramienta conozca:
 | Fichero           | Para un agente                                | Para un demonio                |
 | ----------------- | --------------------------------------------- | ------------------------------ |
 | Configuración     | `~/Library/Application Support/ghchronicle/`  | `/usr/local/etc/ghchronicle/`  |
-| Estado y registro | `~/Library/Application Support/ghchronicle/`  | `/usr/local/var/ghchronicle/`  |
+| Estado, registro, caché | `~/Library/Application Support/ghchronicle/` | `/usr/local/var/ghchronicle/` |
 | Log               | `~/Library/Logs/ghchronicle.log`              | `/usr/local/var/log/`          |
 
 `state_file` tiene un valor por omisión propio, `ghchronicle-state.json` en el
 directorio de trabajo, con el registro de escrituras al lado como
-`ghchronicle-state-written.bin`. El directorio de trabajo de un trabajo de
-launchd no es algo en lo que apoyarse. Ponlo.
+`ghchronicle-state-written.bin` y la caché como `ghchronicle-state-cache.bin`.
+El directorio de trabajo de un trabajo de launchd no es algo en lo que
+apoyarse. Ponlo. Desde la 2.6.1 un ajuste de ruta toma una `~` inicial como el
+directorio personal, así que la configuración de un agente puede decir
+`state_file: ~/Library/Application Support/ghchronicle/state.json`; una versión
+anterior lee la `~` como el nombre de un directorio, y quiere
+`/Users/tu/...` escrito entero.

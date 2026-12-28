@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jmrplens/ghchronicle/v2/internal/collect"
 	"github.com/jmrplens/ghchronicle/v2/internal/config"
 )
 
@@ -97,7 +98,7 @@ type Progress struct {
 	// end; a walk that was stopped saves none of it. Everything the first half
 	// learned would otherwise die with the process: which repository was on
 	// which commit when the dependency diff last ran, which families had taken
-	// a whole page, how far the inbox and the event feed had been read. The
+	// the day's read, how far the inbox and the event feed had been read. The
 	// completion instants alone are not that, and Restore says it leaves the
 	// same state behind as an uninterrupted walk.
 	//
@@ -168,6 +169,43 @@ type Scope struct {
 	// by the ghc:"secret" tag rather than by a list kept here, so a credential
 	// added to a sink later cannot arrive in this file: see scopeSinks.
 	Sinks map[string]string `json:"sinks"`
+	// Measurements is, per sink, the measurements the walk writes to it, for
+	// a walk that writes less than everything it collects: the refill of a
+	// migration. Absent is every measurement to every sink, which is every
+	// backfill, and every checkpoint written before the field existed.
+	//
+	// Part of the scope for the reason Sinks is: "written" means these rows
+	// reached these stores, and a resume writing a measurement the first half
+	// did not would skip every repository the first half recorded, leaving
+	// that measurement's history in the store with the first half missing.
+	Measurements map[string][]string `json:"measurements,omitempty"`
+}
+
+// Narrowed is the scope of a walk of only the families named, nil for every
+// one s holds, and, when keep is not nil, writing only the measurements it
+// names to only the sinks it names. A family the configuration switches off
+// is walked by no run, so naming one does not put it in the scope.
+func (s Scope) Narrowed(families []string, keep map[string][]string) Scope {
+	if families != nil {
+		s.Families = slices.DeleteFunc(slices.Clone(s.Families), func(f string) bool {
+			return !slices.Contains(families, f)
+		})
+	}
+	if keep == nil {
+		return s
+	}
+	sinks := map[string]string{}
+	s.Measurements = map[string][]string{}
+	for name, measurements := range keep {
+		if settings, configured := s.Sinks[name]; configured {
+			sinks[name] = settings
+		}
+		sorted := slices.Clone(measurements)
+		slices.Sort(sorted)
+		s.Measurements[name] = slices.Compact(sorted)
+	}
+	s.Sinks = sinks
+	return s
 }
 
 // ScopeOf is the scope of the backfill cfg describes, bounded by since, which
@@ -363,6 +401,10 @@ func (s Scope) Differs(other Scope) string {
 	if s.Since != other.Since {
 		return fmt.Sprintf("the date bound was %s and is now %s", bound(s.Since), bound(other.Since))
 	}
+	if !sameWrites(s.Measurements, other.Measurements) {
+		return fmt.Sprintf("the walk wrote %s when it began and writes %s now",
+			writes(s.Measurements), writes(other.Measurements))
+	}
 	for _, name := range targetKeys(s.Sinks, other.Sinks) {
 		was, had := s.Sinks[name]
 		now, has := other.Sinks[name]
@@ -376,6 +418,30 @@ func (s Scope) Differs(other Scope) string {
 		}
 	}
 	return ""
+}
+
+// sameWrites says whether two walks write the same measurements to the same
+// sinks. Nil, every measurement to every sink, is only the same as nil.
+func sameWrites(a, b map[string][]string) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	return maps.EqualFunc(a, b, slices.Equal[[]string])
+}
+
+// writes names what a walk writes, for a refusal.
+func writes(m map[string][]string) string {
+	if m == nil {
+		return "every measurement to every sink"
+	}
+	parts := make([]string, 0, len(m))
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		parts = append(parts, strings.Join(m[name], ",")+" to "+name)
+	}
+	if len(parts) == 0 {
+		return "nothing"
+	}
+	return strings.Join(parts, " and ")
 }
 
 // targetKeys is every key of both maps, sorted: a key one side is missing is a
@@ -565,6 +631,39 @@ func (p *Progress) WroteRepo(family, repo string, points int, now time.Time) err
 	return p.save(now)
 }
 
+// Rename points every repository the checkpoint names as written under from
+// at to, which a rename found at discovery calls: the walk carries on under
+// the name the repository has now, and one it delivered under the old name
+// is not walked again under the new. Saved with the next repository.
+func (p *Progress) Rename(from, to string) {
+	if !p.Active() {
+		return
+	}
+	for family, repos := range p.Written {
+		at := slices.Index(repos, from)
+		switch {
+		case at < 0:
+		case slices.Contains(repos, to):
+			p.Written[family] = slices.Delete(repos, at, at+1)
+		default:
+			repos[at] = to
+		}
+	}
+}
+
+// Forget takes a repository out of every family the checkpoint names it as
+// written in, for a name another repository took: what the checkpoint says
+// of it is the other one's, and the one that has it now owes its own walk.
+// Saved with the next repository.
+func (p *Progress) Forget(full string) {
+	if !p.Active() {
+		return
+	}
+	for family, repos := range p.Written {
+		p.Written[family] = slices.DeleteFunc(repos, func(repo string) bool { return repo == full })
+	}
+}
+
 // FinishFamily records that a family's whole pass is written, and saves.
 //
 // The repositories it listed go with it: they are the detail of a family that
@@ -610,19 +709,50 @@ func (p *Progress) Restore(s *State) {
 	// is complete when its last repository reached every sink, which is later
 	// than the mark the interrupted process had written for it.
 	if p.Learned != nil {
-		maps.Copy(s.LastRun, p.Learned.LastRun)
-		maps.Copy(s.FirstSaw, p.Learned.FirstSaw)
-		maps.Copy(s.LastHead, p.Learned.LastHead)
-		maps.Copy(s.LastFull, p.Learned.LastFull)
-		if p.Learned.LastNotified.After(s.LastNotified) {
-			s.LastNotified = p.Learned.LastNotified
-		}
-		if p.Learned.LastEvent != "" {
-			s.LastEvent = p.Learned.LastEvent
-		}
+		restoreLearned(s, p.Learned)
 	}
 	for _, done := range p.Complete {
 		s.Mark(done.Family, done.At)
+	}
+}
+
+// restoreLearned puts into s what the stopped walk had learned and never
+// saved.
+func restoreLearned(s, learned *State) {
+	maps.Copy(s.LastRun, learned.LastRun)
+	maps.Copy(s.FirstSaw, learned.FirstSaw)
+	maps.Copy(s.DeploymentsRead, learned.DeploymentsRead)
+	maps.Copy(s.LastHead, learned.LastHead)
+	maps.Copy(s.CommitHead, learned.CommitHead)
+	maps.Copy(s.LastFull, learned.LastFull)
+	// Added to, run by run, rather than copied over: a run the stopped
+	// walk let go and the state file still holds is asked about once
+	// more and written again on its own identity, which costs a request,
+	// where a run it held and this one dropped would lose its row.
+	if s.HeldRuns == nil {
+		s.HeldRuns = map[string][]collect.HeldRun{}
+	}
+	for key, runs := range learned.HeldRuns {
+		holdIn(s.HeldRuns, key, runs)
+	}
+	// What the stopped walk read of each repository's forks, so that a
+	// fork it saw is still remembered when a later read finds it gone.
+	if s.ForkLists == nil {
+		s.ForkLists = map[string]collect.ForkList{}
+	}
+	maps.Copy(s.ForkLists, learned.ForkLists)
+	// And of each package's tagged versions, a package at a time: the
+	// stopped walk's is the newer, and holds what it forgot as well as
+	// what it added.
+	if s.PackageTags == nil {
+		s.PackageTags = map[string]collect.TaggedPackage{}
+	}
+	maps.Copy(s.PackageTags, learned.PackageTags)
+	if learned.LastNotified.After(s.LastNotified) {
+		s.LastNotified = learned.LastNotified
+	}
+	if learned.LastEvent != "" {
+		s.LastEvent = learned.LastEvent
 	}
 }
 

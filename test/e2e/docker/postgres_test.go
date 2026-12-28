@@ -158,7 +158,7 @@ func TestPostgresKeepsTheDateOfTheEvent(t *testing.T) {
 		// a tag that arrived empty would still satisfy a WHERE on a different
 		// one and the row would look right.
 		row := pgRow(ctx, t, s, `SELECT `+pgUTCTime+`, "owner", "repo", "full_name", "url", "user_url", "starred"
-			FROM "gh_star" WHERE "user" = 'alice'`)
+			FROM "gh_star" WHERE stargazer = 'alice'`)
 		wantColumns(t, row, starGivenAt, "octocat", "hello-world", "octocat/hello-world",
 			"https://github.com/octocat/hello-world/stargazers", "https://github.com/alice", "1")
 	})
@@ -166,13 +166,22 @@ func TestPostgresKeepsTheDateOfTheEvent(t *testing.T) {
 	t.Run("a daily snapshot keeps its own day", func(t *testing.T) {
 		row := pgRow(ctx, t, s, `SELECT `+pgUTCTime+`, "count", "uniques"
 			FROM "gh_traffic" WHERE "kind" = 'views' AND "count" = 120`)
-		wantColumns(t, row, trafficDayAt, "120", "18")
+		wantColumns(t, row, trafficDayAt(), "120", "18")
 	})
 
 	t.Run("a run keeps the moment it finished", func(t *testing.T) {
 		row := pgRow(ctx, t, s, `SELECT `+pgUTCTime+`, "duration_seconds", "success"
 			FROM "gh_workflow_run" WHERE "run_id" = 1000163135`)
-		wantColumns(t, row, runFinishedAt, "220", "t")
+		wantColumns(t, row, runFinishedAt(), "220", "t")
+	})
+
+	// The fixture's fork pull request nobody approved, which GitHub expired
+	// after 30 days as a failure that ran no job: a boolean the tiles read,
+	// and no duration, which no job ran for.
+	t.Run("a run nobody approved says it ran no job", func(t *testing.T) {
+		row := pgRow(ctx, t, s, `SELECT "conclusion", "jobless", "duration_seconds" IS NULL
+			FROM "gh_workflow_run" WHERE "run_id" = 1000163137`)
+		wantColumns(t, row, "failure", "t", "t")
 	})
 
 	t.Run("a day of the star history keeps its own day", func(t *testing.T) {
@@ -188,21 +197,19 @@ func TestPostgresKeepsTheDateOfTheEvent(t *testing.T) {
 		if err != nil {
 			t.Fatalf("time %q: %v", row[0], err)
 		}
-		// The bound is truncated the same way the column is read: pgUTCTime
-		// renders whole seconds, so a point written in the same second the
-		// sweep started comes back rounded down to before it.
-		if at.Before(sweep.Started.Truncate(time.Second)) || at.After(sweep.Finished) {
-			t.Errorf("gh_repo is stamped %s, outside the sweep (%s to %s)",
-				row[0], sweep.Started.Format(time.RFC3339), sweep.Finished.Format(time.RFC3339))
+		// pgUTCTime renders whole seconds, and the instant is one.
+		if !at.Equal(sweep.Now) {
+			t.Errorf("gh_repo is stamped %s, not at the sweep's instant %s", row[0], sweep.Now.Format(time.RFC3339))
 		}
 	})
 
 	t.Run("nothing dated was restamped with the sweep's clock", func(t *testing.T) {
+		requireTheSuiteDay(t, "the instant rows are counted from")
 		for _, table := range []string{"gh_star", "gh_star_day", "gh_traffic", "gh_workflow_run"} {
 			row := pgRow(ctx, t, s, fmt.Sprintf(`SELECT count(*) FROM %q WHERE "time" >= '%s'::timestamptz`,
-				table, sweep.Started.Format(time.RFC3339)))
+				table, sweep.Now.Format(time.RFC3339)))
 			if row[0] != "0" {
-				t.Errorf("%s holds %s rows stamped after the sweep began", table, row[0])
+				t.Errorf("%s holds %s rows stamped at or after the sweep's instant", table, row[0])
 			}
 		}
 	})
@@ -298,7 +305,7 @@ func TestPostgresConvergesOnASecondLoad(t *testing.T) {
 	// And the values are the new ones, not the old ones kept: DO UPDATE rather
 	// than DO NOTHING is what makes today's traffic row converge upwards as
 	// the day fills in.
-	row := pgRow(ctx, t, s, `SELECT "count" FROM "gh_traffic" WHERE "kind" = 'views' AND "time" = '`+trafficDayAt+`'::timestamptz`)
+	row := pgRow(ctx, t, s, `SELECT "count" FROM "gh_traffic" WHERE "kind" = 'views' AND "time" = '`+trafficDayAt()+`'::timestamptz`)
 	if row[0] != "120" {
 		t.Errorf("the traffic day reads %s after the replay, want 120", row[0])
 	}

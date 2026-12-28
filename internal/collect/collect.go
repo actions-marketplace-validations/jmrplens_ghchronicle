@@ -12,6 +12,10 @@ import (
 
 // Repo identifies one repository across every collector.
 type Repo struct {
+	// ID is GitHub's numeric id, zero when it is not known (a name the token
+	// cannot see). It is what still names the repository after a rename or a
+	// transfer, which changes Owner, Name and FullName and keeps the id.
+	ID       int64
 	Owner    string
 	Name     string
 	FullName string
@@ -25,6 +29,33 @@ type Repo struct {
 	// hasDiscussionsEnabled false, so asking them was a third of the daily
 	// GraphQL spend for two hundred and eighteen bytes each.
 	HasDiscussions bool
+	// HasPages is whether the repository publishes a GitHub Pages site, read
+	// from the same listing, so the inventory asks for the site only where
+	// there is one: 12 of the account's repositories on 2026-12-14.
+	HasPages bool
+	// Forks is the fork count the same listing carries, which GitHub keeps
+	// as it counts its forks: hidden accounts' forks and deleted ones are not
+	// in it. Only a repository with one, or with forks remembered from an
+	// earlier pass, is asked for its fork list: on 2026-12-14 eight of the
+	// 73 repositories collected had a fork.
+	Forks int
+	// CreatedAt is when the repository was created, read from the same
+	// listing. For a fork it is when the account forked it, before which
+	// nothing in it is the account's work: see Commits.Author.
+	CreatedAt time.Time
+}
+
+// withRepoID sets repo_id on a row that names somebody else's repository, so
+// a store can tell one repository from another across a rename or a transfer:
+// the full name on the row is the one it had when the row was read, and a
+// repository renamed since writes its later rows under another one. A field,
+// never a tag: a tag added to an existing measurement changes every row's
+// identity. An id GitHub did not answer, zero, writes nothing.
+func withRepoID(fields map[string]any, id int64) map[string]any {
+	if id != 0 {
+		fields["repo_id"] = id
+	}
+	return fields
 }
 
 // isSkippable reports whether an error means "there is nothing here", as
@@ -80,17 +111,21 @@ func isPaginationLimit(err error) bool {
 // stay this narrow. A rate limit, a canceled sweep and a bad token also
 // arrive here, and reading those as "nothing here" would make every remaining
 // collector return no points and report success.
+//
+// GitHub's timeout is not "nothing here" either, and it used to be read as it:
+// a query the gateway gave up on after ten seconds is one too large to finish,
+// and each walk that took it for the end of its data stopped there and
+// reported success. Twelve commit walks did in production between 2026-09-11
+// and 2026-09-18, and a backfill recorded each of those repositories as
+// walked, so nothing past the page was ever read. A caller with a smaller page
+// or batch to ask asks it (every paged walk through smallerPage, Pulls,
+// Commits, the co-authored walk, aliasBatch, Branches); every other one hands
+// the timeout up with what it read.
 func isSkippableGraphQL(err error) bool {
 	if err == nil {
 		return false
 	}
 	if isSkippable(err) {
-		return true
-	}
-	// A query the gateway gave up on is a request too large, not a repository
-	// that went away, so the caller keeps the pages it already walked. Asking
-	// again for the same query would only time out again.
-	if _, ok := errors.AsType[*ghapi.TooLargeError](err); ok {
 		return true
 	}
 	msg := err.Error()
@@ -110,6 +145,33 @@ type Walk struct {
 	// Since stops the walk once the API, which serves newest first, has gone
 	// past this moment. Zero means no bound.
 	Since time.Time
+}
+
+// smallerPage is the page size to ask a GraphQL page again at, on the same
+// cursor, when err is GitHub's timeout: half of size, while size is larger
+// than ten (fifty is asked again at 25, 12 and 6). It answers 0 for any other
+// error and for a page already that small, which the caller hands up.
+//
+// Every paged walk asks it. The timeout comes after GitHub's ten seconds
+// whatever the page costs in points, and a page that has finished in time for
+// months can stop finishing when what it carries grows: the outbound search,
+// a hundred items a page with their repositories, met it fifteen times in the
+// thirty days to 2026-11-16, and the issue timeline, the planning query and
+// the discussion comments had come within a second of it.
+func smallerPage(err error, size int) int {
+	if size <= 10 {
+		return 0
+	}
+	if _, tooLarge := errors.AsType[*ghapi.TooLargeError](err); !tooLarge {
+		return 0
+	}
+	return size / 2
+}
+
+// pageSize is the page a query's variables ask for, under "first".
+func pageSize(vars map[string]any) int {
+	n, _ := vars["first"].(int)
+	return n
 }
 
 // Unbounded is a walk that stops only when the API does.

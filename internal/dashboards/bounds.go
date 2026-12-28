@@ -1,5 +1,7 @@
 package dashboards
 
+import "strings"
+
 // Panels whose range is their own, and why.
 //
 // Grafana's range picker moves the whole page, which is right for a
@@ -29,7 +31,11 @@ const (
 	// commitWindow is the range every gh_commit panel is pinned to. Ninety
 	// days opens 14,485 files, a third of the limit, so the section still
 	// answers after another full backfill roughly doubles the count; a
-	// hundred and eighty days would be 28,627 and would not.
+	// hundred and eighty days would be 28,627 and would not. Loaded into
+	// 3.12.3 Core on 2026-12-09 in time order, production's ninety days were
+	// 4,258 files, and 4,270 written a repository at a time as a checkpointed
+	// backfill writes them: past Core's default limit of 432, so the six
+	// gh_commit panels need it raised there.
 	commitWindow = "90d"
 )
 
@@ -45,17 +51,42 @@ const (
 // this window is refused while the same count over ninety days answers, so
 // now() minus an interval is folded before the files are counted. What it
 // bounds is everything, so the protection is in the size of the tables behind
-// it, and that is measured: the largest of the nine, gh_star, opens 991 files
-// against a limit of 40,000, and the whole set together opens 2,969. Each
-// panel is on the list in bounds_test.go with the reason a narrower window
-// would change its answer.
+// it. Each panel is on the list in bounds_test.go with the reason a narrower
+// window would change its answer and the size of what it reads.
 //
-// A tenth reader is not a panel: repoFlagsJoin reads gh_repo on this window so
-// that the four lists of what to do next can leave out what nobody can act on
-// whatever the page's range is set to. It is the cheapest of the ten, one
-// parquet file and 59 rows measured the same way on 2026-09-17, and it is
-// counted here because the budget is over readers and not over panels.
+// Production has run InfluxDB 3 Enterprise since, whose storage keeps files
+// per day across tables and answers system.parquet_files with no row, so on
+// 2026-12-09 production's rows were loaded into an InfluxDB 3.12.3 Core and
+// its files counted there. Core files a table by ten minute partition and
+// leaves one file in a partition for each snapshot that rewrites it, whatever
+// the rows: three writes inside one snapshot left one file, and an identical
+// rewrite of every row added a file to every partition, as a changed one did.
+// So a table written in time order holds one file per partition with rows,
+// its floor, and grows by its rewrites and not by its rows, which is why the
+// ledger sends a row again only when a field changed. Each panel's own query
+// under EXPLAIN ANALYZE opened what its table holds: 961 files across the
+// thirteen tables behind the fourteen panels, 2 to 249 a table, the most
+// gh_policy_file's 249 and the two alert tables' 183 and 87, which Oldest open
+// alerts reads in two scans, and 36 between the three advisory tables 2.11.0
+// added; every one answered in 0.37 s at most, and on Enterprise in 0.40 to
+// 0.57 s. Core counts its limit per table scan, not per query: Commits behind
+// a red branch read 4,258, 9,356 and 8,096 files under a limit of 10,000.
+//
+// repoFlagsJoin read gh_repo on this window too until 2.11.0, and it was the
+// largest reader, not a panel: gh_repo is stamped at every sweep, so it grows
+// with the clock and not with the account, 89,599 rows in 1,954 partitions on
+// 2026-12-09, twenty-four a day since 2026-09-17, which would have reached the
+// 40,000 in about four years and was past Core's default of 432 at eighteen
+// days. It reads the picker's seven days now: see there.
 const wholeHistory = "time > now() - INTERVAL '30 years'"
+
+// esWholeHistory is the same window for Elasticsearch, whose every query the
+// dashboard range bounds: the datasource filters on the panel's range before
+// anything a query says, so a panel there reads everything only by keeping a
+// range of its own, the panel option Grafana sends in place of the page's.
+// Thirty years, as above, and the header says so. Only a panel whose rows are
+// few enough to read whole carries it, the advisory tables.
+const esWholeHistory = "30y"
 
 // The sentence each bounded panel carries, so the badge in the header is
 // explained rather than merely noticed.
@@ -88,9 +119,17 @@ func bounded() Opts { return Opts{"time_from": commitWindow} }
 // unactionable rows out instead: see repoFlagsJoin. This sentence stays on the
 // panels that count, where leaving rows out would be answering a different
 // question from the one the title asks.
-const forksIncluded = "The repository picker holds every repository the account can see, " +
-	"its forks and its archived ones alongside its own, so a count here is over all of " +
-	"them until the picker is narrowed."
+//
+// What the picker holds is what the sweeps collect, so the sentence names the
+// settings and not a number: with include_forks and include_archived off, the
+// default, it lists neither kind, and it lists the archived ones for a while
+// after a backfill, which walks them whatever the setting says. How long
+// depends on the store: seven days of gh_repo in the SQL stores, the range in
+// Elasticsearch and Prometheus, and as long as the path exists in Graphite.
+const forksIncluded = "The repository picker holds the repositories the sweeps collect: " +
+	"forks too when `include_forks` is on, and archived ones when `include_archived` is on " +
+	"and for a while after a backfill, which collects them either way. A count here is " +
+	"over every repository the picker holds until it is narrowed."
 
 // archivedLeftOut is what a list of what to do next says where it leaves the
 // archived repositories out. A pull request in one cannot be merged, an issue
@@ -121,5 +160,54 @@ const noRepoFlagsHere = "Only gh_repo carries the fork and archived flags and th
 // median day holds 44: the bar was a week, aligned to the epoch by
 // date_bin(INTERVAL '7 days', time), under a title that said day. Thirteen
 // panels said it. The bucket is not the thing to change, so the titles are.
-const bucketFollowsRange = "One bar is one bucket, and the bucket widens with the range: " +
-	"a day over a month, a week over a year."
+//
+// panel() finishes the sentence with the rule the panel's own floor gives,
+// bucketRule, since the thirty-three charts that carry it have floors of a
+// day, an hour and five minutes. It said "a day over a month, a week over a
+// year" on every one of them, and neither held: over a month an hour's floor
+// draws six hours, and a year over a hundred is 3.65 days, which Grafana
+// rounds to a day; a week takes a range of seven hundred days.
+const bucketFollowsRange = "One bar is one bucket, and the bucket widens with the range."
+
+// bucketRule is how wide a bucket is for the floor a chart names, stated as
+// Grafana computes it: the range over the panel's maxDataPoints, a hundred
+// (see binned), rounded by roundInterval, and never under the floor. The
+// examples are what that table rounds to (internal/grafana/intervals.go
+// reproduces it).
+var bucketRule = map[string]string{
+	"1d": "a hundredth of it, rounded as Grafana rounds an interval and never under a day, " +
+		"which is a day up to a range of seven hundred days and a week from there",
+	"1h": "a hundredth of it, rounded as Grafana rounds an interval and never under an hour, " +
+		"which is six hours over a month and a day over a year",
+	"5m": "a hundredth of it, rounded as Grafana rounds an interval and never under five " +
+		"minutes, which is fifteen minutes over a day and six hours over a month",
+}
+
+// bucketSentence is bucketFollowsRange finished for one panel: a point rather
+// than a bar on a chart of lines, and the rule of its floor.
+func bucketSentence(title string, o Opts) string {
+	floor := optString(o, "interval", "")
+	rule, ok := bucketRule[floor]
+	if !ok {
+		panic(title + ": a chart whose bucket follows the range names no floor it has a rule for: " + floor)
+	}
+	sentence := strings.TrimSuffix(bucketFollowsRange, ".") + ": " + rule + "."
+	if !optBool(o, "bars", false) {
+		sentence = strings.Replace(sentence, "One bar is", "One point is", 1)
+	}
+	return sentence
+}
+
+// estimatedInInfluxDB is what a chart that draws a percentile other than the
+// median says of it. Every median is exact in both SQL stores (see pgMedian).
+// No other percentile can be in InfluxDB without leaving InfluxDB 3 Core 3.4
+// to 3.8 behind, the releases before 3.9.0 the dashboard answers on (3.4 is
+// its oldest: see runsRead and sqlReserved), since those versions refuse
+// DataFusion's exact percentile_cont, so the InfluxDB SQL keeps the estimate and the panel says
+// that it is one: the same estimate read 52 s for a median whose exact value
+// was 47.5 s.
+func estimatedInInfluxDB(which string) string {
+	return "In InfluxDB the " + which + " is an estimate (approx_percentile_cont, a t-digest), " +
+		"since InfluxDB 3 Core has no exact percentile before 3.9.0, so it can read " +
+		"differently from the exact one PostgreSQL draws; the median is exact in both."
+}

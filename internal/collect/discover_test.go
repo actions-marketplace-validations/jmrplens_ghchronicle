@@ -1,9 +1,11 @@
 package collect
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 func names(repos []Repo) []string {
@@ -16,15 +18,7 @@ func names(repos []Repo) []string {
 }
 
 func equalNames(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return slices.Equal(a, b)
 }
 
 func TestDiscoverFilters(t *testing.T) {
@@ -158,7 +152,6 @@ func TestDiscoverSetsTheArchivedAside(t *testing.T) {
 	// totals row puts the archive on record.
 	f := newFixtureServer(t)
 	f.file("/user/repos", "user_repos.json")
-	f.file("/repos/octocat/old-thing", "repo_archived_fork.json")
 	found, err := Discover(ctx(t), f.Client, &Filter{User: "octocat", Repos: []string{"octocat/old-thing"}})
 	if err != nil {
 		t.Fatal(err)
@@ -175,21 +168,23 @@ func TestDiscoverNamedRepositoryOverridesEveryFilter(t *testing.T) {
 	t.Parallel()
 	f := newFixtureServer(t)
 	f.file("/user/repos", "user_repos.json")
-	// An archived fork, excluded twice over by the defaults and once more
-	// by the glob. Naming it wins.
-	f.file("/repos/octocat/linguist", "repo_archived_fork.json")
+	f.file("/repos/someone/a-fork-i-maintain", "repo_named_elsewhere.json")
+	// Two archived forks, excluded twice over by the defaults and once more
+	// by a glob each, one the listing returned and one it did not. Naming
+	// them wins.
 	found, err := Discover(ctx(t), f.Client, &Filter{
-		User: "octocat", Repos: []string{"octocat/linguist", "octocat/hello-world"},
-		Exclude: []string{"octocat/*"},
+		User:    "octocat",
+		Repos:   []string{"octocat/old-fork", "octocat/hello-world", "someone/a-fork-i-maintain"},
+		Exclude: []string{"octocat/*", "someone/*"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := names(found.Repos); !equalNames(got, []string{"octocat/hello-world", "octocat/linguist"}) {
+	if got := names(found.Repos); !equalNames(got, []string{"octocat/hello-world", "octocat/old-fork", "someone/a-fork-i-maintain"}) {
 		t.Errorf("got %v", got)
 	}
 	for _, r := range found.Repos {
-		if r.FullName == "octocat/linguist" && (!r.Fork || !r.Archived) {
+		if r.FullName != "octocat/hello-world" && (!r.Fork || !r.Archived) {
 			t.Errorf("named repository lost its flags: %+v", r)
 		}
 	}
@@ -198,6 +193,58 @@ func TestDiscoverNamedRepositoryOverridesEveryFilter(t *testing.T) {
 	found, err = Discover(ctx(t), f.Client, &Filter{Repos: []string{"nobody/nothing"}})
 	if repos := found.Repos; err != nil || len(repos) != 1 || repos[0].Owner != "nobody" || repos[0].Name != "nothing" {
 		t.Errorf("repos=%v err=%v", repos, err)
+	}
+}
+
+// TestDiscoverTakesANamedRepositoryFromTheListing is the discovery half of
+// issue #86. The listing already carries the four flags discovery wants, and
+// on the account it was measured on every named repository was a fork the
+// listing had returned and the filter had dropped, each read again every hour
+// to learn those same four flags. A name the listing returned is taken from
+// it, whatever case it is spelt in, and keeps the spelling it was given; a
+// name it did not return is still read.
+func TestDiscoverTakesANamedRepositoryFromTheListing(t *testing.T) {
+	t.Parallel()
+	f := newFixtureServer(t)
+	f.file("/user/repos", "user_repos.json")
+	f.file("/repos/someone/a-fork-i-maintain", "repo_named_elsewhere.json")
+	found, err := Discover(ctx(t), f.Client, &Filter{
+		User:  "octocat",
+		Repos: []string{"octocat/old-fork", "OctoCat/Linguist", "someone/a-fork-i-maintain"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/repos/octocat/old-fork", "/repos/OctoCat/Linguist", "/repos/octocat/linguist"} {
+		if n := len(f.calls(path)); n != 0 {
+			t.Errorf("%s was read %d times, and the listing had already said what it is", path, n)
+		}
+	}
+	if n := len(f.calls("/repos/someone/a-fork-i-maintain")); n != 1 {
+		t.Errorf("a name the listing did not return was read %d times, want once", n)
+	}
+
+	want := map[string]Repo{
+		"octocat/old-fork": {ID: 1296277, Owner: "octocat", Name: "old-fork", FullName: "octocat/old-fork", Fork: true, Archived: true},
+		"OctoCat/Linguist": {
+			ID: 1296270, Owner: "OctoCat", Name: "Linguist", FullName: "OctoCat/Linguist", Fork: true,
+			CreatedAt: time.Date(2026, 7, 8, 0, 10, 27, 0, time.UTC),
+		},
+		"someone/a-fork-i-maintain": {
+			ID: 99, Owner: "someone", Name: "a-fork-i-maintain", FullName: "someone/a-fork-i-maintain",
+			Fork: true, Archived: true, HasDiscussions: true, HasPages: true,
+		},
+	}
+	for _, r := range found.Repos {
+		if w, named := want[r.FullName]; named {
+			if r != w {
+				t.Errorf("%s discovered as %+v, want %+v", r.FullName, r, w)
+			}
+			delete(want, r.FullName)
+		}
+	}
+	for name := range want {
+		t.Errorf("%s was named and not discovered: %v", name, names(found.Repos))
 	}
 }
 
@@ -239,20 +286,49 @@ func TestDiscoverReadsWhetherDiscussionsAreOn(t *testing.T) {
 	t.Parallel()
 	f := newFixtureServer(t)
 	f.file("/user/repos", "user_repos.json")
-	f.file("/repos/octocat/linguist", "repo_archived_fork.json")
-	found, err := Discover(ctx(t), f.Client, &Filter{User: "octocat", Repos: []string{"octocat/linguist"}})
+	f.file("/repos/someone/a-fork-i-maintain", "repo_named_elsewhere.json")
+	found, err := Discover(ctx(t), f.Client, &Filter{User: "octocat", Repos: []string{"someone/a-fork-i-maintain"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]bool{
-		"octocat/hello-world":  true,
-		"octocat/experiment-1": false,
-		"octocat/linguist":     true,
+		"octocat/hello-world":       true,
+		"octocat/experiment-1":      false,
+		"someone/a-fork-i-maintain": true,
 	}
 	for _, r := range found.Repos {
 		if on, known := want[r.FullName]; known && r.HasDiscussions != on {
 			t.Errorf("%s: HasDiscussions = %v, want %v", r.FullName, r.HasDiscussions, on)
 		}
+	}
+}
+
+// TestDiscoverReadsWhetherAPagesSiteIsPublished is what keeps the inventory's
+// read of a Pages site to the repositories that have one, 12 of the account's
+// on 2026-12-14: the flag comes from the same listing and the same one-off
+// read of a named repository as the forum's.
+func TestDiscoverReadsWhetherAPagesSiteIsPublished(t *testing.T) {
+	t.Parallel()
+	f := newFixtureServer(t)
+	f.file("/user/repos", "user_repos.json")
+	f.file("/repos/someone/a-fork-i-maintain", "repo_named_elsewhere.json")
+	found, err := Discover(ctx(t), f.Client, &Filter{User: "octocat", Repos: []string{"someone/a-fork-i-maintain"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"octocat/hello-world":       true,
+		"octocat/experiment-1":      false,
+		"someone/a-fork-i-maintain": true,
+	}
+	for _, r := range found.Repos {
+		if on, known := want[r.FullName]; known && r.HasPages != on {
+			t.Errorf("%s: HasPages = %v, want %v", r.FullName, r.HasPages, on)
+		}
+		delete(want, r.FullName)
+	}
+	if len(want) != 0 {
+		t.Errorf("not discovered: %v", want)
 	}
 }
 
@@ -275,4 +351,26 @@ func TestExcluded(t *testing.T) {
 			t.Errorf("excluded(%q, %v) = %v, want %v", tc.full, tc.patterns, got, tc.want)
 		}
 	}
+}
+
+// TestDiscoverKeepsWhenARepositoryWasCreated: a fork's commits are read from
+// when the account forked it, which the listing says and a fork's history
+// filtered by author needs, or GitHub walks the upstream's whole history.
+func TestDiscoverKeepsWhenARepositoryWasCreated(t *testing.T) {
+	t.Parallel()
+	f := newFixtureServer(t)
+	f.file("/user/repos", "user_repos.json")
+	got, err := Discover(ctx(t), f.Client, &Filter{User: "octocat", IncludeForks: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range got.Repos {
+		if r.FullName == "octocat/linguist" {
+			if want := time.Date(2026, 7, 8, 0, 10, 27, 0, time.UTC); !r.CreatedAt.Equal(want) {
+				t.Errorf("linguist created %v, want %v", r.CreatedAt, want)
+			}
+			return
+		}
+	}
+	t.Error("the fork was not discovered")
 }

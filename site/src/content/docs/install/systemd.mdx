@@ -81,12 +81,21 @@ almost nothing: an outbound TCP socket and one writable directory.
 the right ownership on start, so the state file has somewhere to live without a
 manual `mkdir` and a `chown` that someone will forget after a reinstall.
 
-Two files live there, not one. Beside `state.json` the sweep keeps its write
+Five files live there, not one. Beside `state.json` the sweep keeps its write
 ledger, `state-written.bin` by default, which is what stops an unchanged point
-being written again; `ReadWritePaths` covers the directory, so both are already
-allowed. Put either somewhere else and that path needs adding here, and losing
-the ledger costs one sweep of rewriting:
-[only what changed is written](/ghchronicle/sinks/#only-what-changed-is-written).
+being written again, and its cache, `state-cache.bin`, which is what lets a
+restart ask GitHub only for what changed; and the service holds `state-lock`
+for as long as it runs, which is how `-migrate -yes` knows not to change the
+stores under it, and `state-written.bin.lock`, which is how a `-once` or a
+backfill knows the ledger is the service's, or another's. A backfill, or the reading back of a
+[migration](/ghchronicle/install/upgrading/#migrations), that stops half way
+leaves its checkpoint there too. `ReadWritePaths` covers the directory, so all
+of them are already allowed. Put the state file or the ledger
+somewhere else and that path needs adding here, and the cache follows the state
+file wherever it goes. Losing the ledger costs one sweep of rewriting:
+[only what changed is written](/ghchronicle/sinks/#only-what-changed-is-written);
+losing the cache, one sweep at full price:
+[the cache beside it](/ghchronicle/configuration/#the-cache-beside-it).
 
 ## Installing it
 
@@ -109,6 +118,9 @@ the ledger costs one sweep of rewriting:
     - /var/lib/ghchronicle/
       - state.json created by the service
       - state-written.bin the write ledger, beside it
+      - state-cache.bin the cache, beside it too
+      - state-lock held by the service while it runs
+      - state-written.bin.lock held by whatever keeps the ledger
 
     </FileTree>
 
@@ -135,6 +147,13 @@ the ledger costs one sweep of rewriting:
     sudo systemctl status ghchronicle
     ```
 
+    The first sweep runs every family, since none has run yet, except that
+    the service starts at most one family of six hours or more a sweep:
+    `traffic`, `stats`, `forks` and the rest of the eleven reach the store
+    over the first two and a half hours, and only this once. See [the slow
+    families take
+    turns](/ghchronicle/configuration/cadences/#the-slow-families-take-turns).
+
 </Steps>
 
 ## What to watch
@@ -142,17 +161,24 @@ the ledger costs one sweep of rewriting:
 The log says what was written and where.
 
 ```text
-level=INFO msg=written sink=influxdb family=traffic points=629
-level=INFO msg="rate budget" bucket=core remaining=4354 limit=5000
+level=INFO msg=written sink=influxdb family=repo points=934 unchanged=1955
+level=INFO msg="rate budget" bucket=core remaining=4477 limit=5000
 ```
 
-Two warnings are worth an alert:
+[What the log says on a good
+day](/ghchronicle/configuration/logging/#what-the-log-says-on-a-good-day) has
+every routine line.
+
+Three warnings are worth an alert:
 
 - **`rate limit reserve reached`** means a family was skipped to protect the
   budget. Once is fine; every sweep means the cadences are too fast for the
   number of repositories.
 - **`family failed everywhere, not marking it as run`** means every repository
   failed for one family, so it will be retried rather than treated as done.
+- **`migration pending`**, at every start after an upgrade, means a store still
+  holds rows in a shape this release no longer writes, and the start left
+  them: see [after an upgrade](#after-an-upgrade).
 
 ```sh
 journalctl -u ghchronicle -f
@@ -165,6 +191,45 @@ journalctl -u ghchronicle -p warning --since today
   removed a restriction.
 </Aside>
 
+## After an upgrade
+
+Replace the binary and restart the service. Under the default
+[`migrate: auto`](/ghchronicle/configuration/#migrate), the start checks every
+store against the changes the new release carries and, before its first sweep,
+applies on its own each one that loses nothing, saying so at `WARN`. A change
+it leaves is a `WARN` at every start, naming the store, the reason and the two
+commands: [what a start does about
+it](/ghchronicle/install/upgrading/#what-a-start-does-about-it).
+
+Run those as the service's own user and with its environment file, with the
+service stopped, since `-migrate -yes` refuses to run beside it:
+
+```sh
+sudo systemctl stop ghchronicle
+sudo systemd-run --uid=ghchronicle --gid=ghchronicle --pipe --wait --collect \
+  --property=EnvironmentFile=/etc/ghchronicle/ghchronicle.env \
+  /usr/local/bin/ghchronicle -config /etc/ghchronicle/config.yaml -migrate
+sudo systemd-run --uid=ghchronicle --gid=ghchronicle --pipe --wait --collect \
+  --property=EnvironmentFile=/etc/ghchronicle/ghchronicle.env \
+  /usr/local/bin/ghchronicle -config /etc/ghchronicle/config.yaml -migrate -yes
+sudo systemctl start ghchronicle
+```
+
+The first prints the plan and changes nothing; the second applies it and reads
+back what it cleared. `systemd-run` reads the environment file as root, as the
+unit does, so it stays mode 600, and runs the binary as `ghchronicle`: measured
+on systemd 257, a command started that way saw the token of a file only root
+could read and ran as the user named. Run by root instead, `-migrate -yes`
+saves the files it rewrites beside the state file as root's, mode 600,
+`state.json` among them, and the service, which runs as `ghchronicle`, then
+stops at its start and names the file rather than start from a new one, which
+would forget a refill still owed: `chown ghchronicle:ghchronicle` it back.
+
+With `-once` run from cron rather than a service, comment the line out for the
+length of the two commands: a `-once` holds only the write ledger's lock while
+it sweeps, which `-migrate -yes` does not take, so nothing stops it running
+beside `-migrate -yes`.
+
 ## cron instead of a service
 
 `-once` runs a single sweep and exits, which is all a scheduler needs.
@@ -173,7 +238,35 @@ journalctl -u ghchronicle -p warning --since today
 0 * * * * /usr/local/bin/ghchronicle -config /etc/ghchronicle/config.yaml -once
 ```
 
-Keep the state file on a persistent path even in this mode. It is what stops
-the stargazer walk and the year-by-year contribution backfill happening again
-on every run. Note that an hourly cron gives every family an hourly cadence at
-best, so the fifteen-minute rhythm of `actions` is lost.
+Keep the state file on a persistent path even in this mode. Without it every
+run collects every family, whatever its cadence, and walks the stargazer list,
+the whole star history and the co-authored pull requests again; the cache file
+beside it is what lets a run ask GitHub only for what changed. Note that an
+hourly cron gives every family an hourly cadence at best, so the five that run
+every fifteen minutes, `actions`, `events`, `notifs`, `activity` and
+`ratelimit`, run four times less often: a workflow run's queue time is read
+after it is over, and a notification thread moved twice inside the hour shows
+only its second move.
+
+A `-once` keeps [the write
+ledger](/ghchronicle/sinks/#only-what-changed-is-written) as the service does,
+from 2.11.0 on: it loads `state-written.bin` when it starts and saves it when it
+ends, so each run sends a store only what changed since the last one. Up to
+2.10.0 it kept none and sent every row it offered, every run, and on InfluxDB 3
+Core, which never compacts, each of those rewrites is a file: measured on 3.12.3,
+an hourly `-once` added about 366 Parquet files a run to the contribution
+calendar alone, past 40,000 in about four and a half days, against [a query file
+limit](/ghchronicle/sinks/influxdb/#rewriting-is-free-in-rows-and-not-in-files)
+of 432. Two runs that meet, one still sweeping when cron starts the next, take
+turns: the second says it is waiting for the first, and then starts from the
+marks, the cache and the ledger the first left, so it runs only what is still
+due. It waits for as long as the shortest cadence the configuration runs,
+fifteen minutes at the built-in ones, and then ends without sweeping and exits
+0, saying who holds the ledger, so a run that hung keeps the schedule's next
+starts from piling up behind it. While a backfill runs on the same files a
+`-once` ends at once in the same way, and the first start after the backfill
+runs what is due. A `-once` run by hand beside the service on the same files
+waits for nobody: the ledger is the service's, so it keeps none and writes every
+row it offers. And a store wiped between two runs gets back only what changes
+after, as under the service, until `state-written.bin` is deleted or one run is
+made with `dedupe_file: off`.

@@ -1,6 +1,6 @@
 ---
 title: PostgreSQL
-description: INSERT statements you pipe into psql, the schema they declare, and why the conflict clause updates rather than does nothing.
+description: The two ways into PostgreSQL, INSERT statements you pipe into psql and a sink that connects, the schema both declare, and why the conflict clause updates rather than does nothing.
 searchTitle: Store GitHub metrics in PostgreSQL
 ---
 
@@ -24,6 +24,14 @@ INSERT statements in PostgreSQL's dialect, written to a rotating file or, with
 ```sh
 ghchronicle -config config.yaml -once | psql "$DATABASE_URL"
 ```
+
+A `-once` prints every row it offers at every run, whatever the [write
+ledger](/ghchronicle/sinks/#only-what-changed-is-written) says for the other
+stores: nothing tells this sink what psql loaded, and psql goes on past a
+statement it refused, so a row recorded as sent would be held back from the
+next run after a load that failed. The upsert below makes the rows printed
+again the same rows. Only `dedupe: true`, set in so many words, keeps a ledger
+for it there.
 
 This is one of two ways into PostgreSQL, and the other one connects:
 
@@ -71,7 +79,10 @@ what makes a rewrite of the fourteen-day traffic window converge instead of
 accumulate.
 
 ```sql
-CREATE TABLE IF NOT EXISTS "gh_traffic" ("time" TIMESTAMPTZ NOT NULL, "full_name" TEXT NOT NULL DEFAULT '', "kind" TEXT NOT NULL DEFAULT '', "owner" TEXT NOT NULL DEFAULT '', "repo" TEXT NOT NULL DEFAULT '', "count" BIGINT, "uniques" BIGINT, "url" TEXT, PRIMARY KEY ("time", "full_name", "kind", "owner", "repo"));
+CREATE TABLE IF NOT EXISTS "gh_traffic" ("time" TIMESTAMPTZ NOT NULL, "full_name" TEXT NOT NULL DEFAULT '', "kind" TEXT NOT NULL DEFAULT '', "owner" TEXT NOT NULL DEFAULT '', "repo" TEXT NOT NULL DEFAULT '', PRIMARY KEY ("time", "full_name", "kind", "owner", "repo"));
+ALTER TABLE "gh_traffic" ADD COLUMN IF NOT EXISTS "count" BIGINT;
+ALTER TABLE "gh_traffic" ADD COLUMN IF NOT EXISTS "uniques" BIGINT;
+ALTER TABLE "gh_traffic" ADD COLUMN IF NOT EXISTS "url" TEXT;
 INSERT INTO "gh_traffic" ("time", "full_name", "kind", "owner", "repo", "count", "uniques", "url") VALUES ('2026-09-07T00:00:00Z'::timestamptz, 'acme/telemetry', 'views', 'acme', 'telemetry', 41, 12, 'https://github.com/acme/telemetry/graphs/traffic') ON CONFLICT ("time", "full_name", "kind", "owner", "repo") DO UPDATE SET "count" = EXCLUDED."count", "uniques" = EXCLUDED."uniques", "url" = EXCLUDED."url";
 ```
 
@@ -84,14 +95,213 @@ INSERT INTO "gh_traffic" ("time", "full_name", "kind", "owner", "repo", "count",
 ## How the declarations arrive
 
 The `CREATE TABLE IF NOT EXISTS` is emitted the first time a measurement is
-seen in a file, with the union of the columns that batch carries. A column that
-turns up in a later batch arrives as `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`.
-A rotated file starts its declarations again, so any one file can be replayed
-on its own.
+seen in a file, or by a connecting sink's process, with the time and the tags
+the key is made of. Each field of the union that batch carries follows it as
+`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, and so does a field that turns up
+in a later batch. The fields are never in the `CREATE TABLE`, because that
+statement does nothing to a table an earlier release made: a field the release
+did not write would reach the `INSERT` with no column, and PostgreSQL refuses
+the statement and the batch around it. Adding a field's column if it is
+missing means the same thing to a new table and an old one. A rotated file
+starts its declarations again, so any one file can be replayed on its own.
 
-A tag first seen after the table was declared cannot join the primary key
-without rewriting it, so it becomes a plain column. That only happens when a
-collector changes its tag set between sweeps.
+So a file replayed into a database that already holds its tables makes psql
+print a notice for every declaration that finds its work done, one for the
+`CREATE TABLE` and one for each column the table already has:
+
+```text
+NOTICE:  relation "gh_traffic" already exists, skipping
+NOTICE:  column "count" of relation "gh_traffic" already exists, skipping
+```
+
+Those are expected. An `ERROR` line is not.
+
+The connecting sink does not send every one of those `ALTER TABLE`s. It asks
+the catalog which columns a table already has the first time its process meets
+the table, and adds only the ones it lacks. PostgreSQL takes an `ALTER TABLE`'s
+exclusive lock before it checks `IF NOT EXISTS`, so one per field on every
+restart waited for each Grafana query reading the table and held up every
+query after it. **Measured against PostgreSQL 18.6** with a reader holding a
+table open: `CREATE TABLE IF NOT EXISTS` returned in under a millisecond, while
+an `ADD COLUMN IF NOT EXISTS` for a column already there waited until a one
+second `lock_timeout` refused it, and a `SELECT` behind it waited three seconds.
+A statement the server refuses is sent again on the next write rather than
+taken as done.
+
+The connecting sink also declares, at every start of the service, a `-once`
+or a backfill, each table the database does not have yet, the way the first
+row of it would: the key of its tags, then a column per field, typed as its
+rows will be. A dashboard panel over a measurement nothing has written yet,
+one a new release adds or one of a family the configuration leaves off, then
+answers nothing until rows come, where PostgreSQL refused the whole query with
+`relation ... does not exist`. Each table is declared in one transaction, so
+a start stopped part way leaves no table without its fields, which the next
+start would take for one that exists. A table that exists is never touched,
+and `-migrate -yes` declares none. The file sink does not: it cannot ask the
+database what it holds.
+
+A tag is different, because it is part of the key. One first seen after the
+table was declared, in the same file or the same process, cannot join the
+primary key without rewriting it, so it becomes a plain column. That only
+happens when a collector changes its tag set between sweeps.
+
+A table an earlier release made is another matter, and a release that changes
+a measurement's tags changes what loads into it. **Measured against PostgreSQL
+18.6** on 2026-09-27:
+
+- A tag a later release adds gets no column from either sink, so every `INSERT`
+  of that measurement is refused with `column ... does not exist`, and in the
+  connecting sink the other rows of the same batch with it.
+- A tag a later release stops writing, as 2.6.1 stopped writing `is_answer` on
+  `gh_discussion_comment`, leaves the file's `ON CONFLICT` naming a key the
+  table does not have. psql refuses each of those statements with "there is no
+  unique or exclusion constraint matching the ON CONFLICT specification", and
+  the rest of the file loads. The connecting sink reads the table's own key
+  from the catalog and conflicts on that, so it goes on writing, and its new
+  rows sit beside the old ones with the empty string in the column no longer
+  written, the two shapes InfluxDB holds as well.
+
+The clean way out of either is to drop the table and let the sweeps, and a
+backfill for the history, fill it again, which is what `-migrate -yes` does for
+the changes the binary knows of: see below. A collector with the connecting
+sink writes on across the drop. Its first write after it is refused with
+`relation ... does not exist`, since the sink declares a table once per
+process; the sink then forgets the tables of that batch, declares them again
+and sends the batch once more, which creates the table afresh. **Measured
+against PostgreSQL 18.6**: before this, every later write of the table and the
+rest of its batch were refused until a restart.
+[How to read the tables](/ghchronicle/collectors/measurements/#how-to-read-the-tables)
+shows how to rebuild a key by hand instead.
+
+## What a migration does here
+
+When a release changes what a measurement's rows are keyed by,
+[`-migrate`](/ghchronicle/install/upgrading/#migrations) asks the connecting
+sink's database whether any row holds a value in the old tag's column, in the
+schema the sink writes to, and applying the change renames that one table in
+that schema, which keeps every row, index and key it had:
+
+```sql
+ALTER TABLE "<schema>"."gh_discussion_comment" RENAME TO "gh_discussion_comment-20261001T091004";
+```
+
+The name is the measurement, a dash and the instant in UTC, so it has to be
+quoted. The rename takes the same exclusive lock a drop does, which waits
+behind every Grafana query reading the table, so it is sent under a 5 second
+`lock_timeout`, three times; a table that stays busy longer leaves the change
+pending with the lock's reason. The sink's next write creates the table under
+the old name with the new key, whose index takes the name
+`gh_discussion_comment_pkey1` beside the copy's. **Measured against PostgreSQL
+18.6**: the rename took 7 ms, touched no other schema, and a sink that had
+written the table before it wrote on after it.
+
+ghchronicle drops the copy once it has been kept 24 hours: after a sweep of the
+service, at the next start of any run, or at the next `-migrate -yes`, each
+with its own `lock_timeout`. `-uninstall data` lists it with the other `gh_`
+tables. Until then undoing the change is two statements:
+
+```sql
+DROP TABLE "gh_discussion_comment";
+ALTER TABLE "gh_discussion_comment-20261001T091004" RENAME TO "gh_discussion_comment";
+```
+
+The SQL file cannot be asked, so the state file's record of the release that
+first wrote it decides, and applying the change writes the drop into the file,
+after everything already there:
+
+```sql
+DROP TABLE IF EXISTS "gh_discussion_comment";
+```
+
+The sink then forgets the table, so the next rows of that measurement declare
+it again after the drop. Replayed in order, the database loses the table in the
+old shape and gains it in the new one. **Measured with psql against PostgreSQL
+18.6**: without the drop, the new rows are refused against the old key; with
+it, the file loads whole. The drop reaches whatever the file is replayed into,
+where nothing is kept aside, so a start never applies it on its own; `-migrate
+-yes` does. A file replayed on its own, without the one that holds the drop,
+still meets the old table, and a rotation that deletes that file before it was
+replayed takes the drop with it.
+
+With `path: "-"` the drop and the rows read again go to standard output, and
+`-migrate -yes` prints its plan and its report on standard error, so standard
+output is the SQL alone and takes the same pipe as `-once`:
+
+```sh
+ghchronicle -config config.yaml -migrate -yes | psql "$DATABASE_URL"
+```
+
+**Measured with psql against PostgreSQL 18.6**: piped this way, the table
+2.6.0 made was dropped and made again with the new key, holding the comments
+read again. Before, the plan went first on the same stream, psql read its first
+line as the start of a statement and lost the drop with it, and the target kept
+the old table while the state file recorded the change as applied. Run without
+the pipe, the SQL goes to the terminal and nowhere else, and the change is
+still recorded as applied.
+
+**What GitHub no longer serves is carried over from the copy** for a change
+whose old tags are said as fields in the new shape, which 2.9.0's Dependabot
+alerts are. Once the refill ends, the copy and the table are compared item by
+item, the renamed copy is asked for the rows of the items the table lacks, each
+value as its column holds it, and the sink writes them in the new shape, into
+the table keyed without the old tags: in the containerised suite, an alert the
+refill did not write came back with its severity, relationship and scope as
+columns outside the key. A carry that fails leaves the refill owed, and the copy
+is not dropped while it is.
+
+**The move of 2.10.0 is in place.** A run or a job keyed at its second is moved
+to an instant of its own (see [To 2.10.0](/ghchronicle/install/upgrading/#to-2100))
+by `-migrate -yes` alone, never by a start. The connecting sink first copies the
+table to `<measurement>-<instant>` with every index, then, in one transaction,
+fills `job_id` from the end of a job's `url` where it is empty, inserts each row
+on a whole second at its own instant, deletes the row it came from, and keeps a
+row already at that instant over the moved one. A table with nothing on the
+second is not copied. ghchronicle drops the copy 24 hours later, as it drops any.
+Into the SQL file the move is one `DO` block naming the one table, which moves
+it where the file is replayed and does nothing where the table does not exist.
+Until `-migrate -yes` has written it, a SQL file is written each run and job at
+its second, a new file too, since it may be replayed into a database 2.9.0
+wrote. **Run against PostgreSQL 17**: the job 55001234567 landed at `.291567` of its
+second, a second move changed nothing, and the other tables were untouched.
+
+**A prune deletes in place.** Rows a release no longer writes, each only where
+the table holds the row that replaces it, are removed by `-migrate -yes` alone,
+never by a start. Each is named by its whole identity, read from the table
+first, and the rows are counted before anything changes: a table that holds
+none of them is not copied. Otherwise the table is copied to
+`<measurement>-<instant>` with every index and, in one transaction, each row is
+deleted by its instant and every tag it is held to, compared with
+`IS NOT DISTINCT FROM` so that a column a row holds NULL in, a tag first seen
+within one process, matches; a delete that would remove more than one row
+undoes the whole prune. ghchronicle drops the copy 24 hours later. Into the SQL
+file a prune is one `DO` block per measurement naming the one table, each rule
+a `DELETE` in a block of its own that a column the replayed table lacks ends
+alone, and nothing at all where the table does not exist.
+
+**A renamed repository's doubles are deleted the same way.** The rows of an old
+name whose instant and every other tag the new name also holds are deleted by
+`-migrate -yes` alone, after GitHub says the old name still leads to the same
+repository, in the same transaction as any prune of the table; into the SQL
+file each measurement with a `full_name` tag gets one `DELETE` that compares
+the same columns: [what a renamed repository leaves](/ghchronicle/install/upgrading/#what-a-renamed-repository-leaves).
+
+**A reshape is in place.** When a release makes tags fields (see [what a
+reshape does in each
+store](/ghchronicle/install/upgrading/#what-a-reshape-does-in-each-store)),
+`-migrate -yes` alone, never a start, copies the table to
+`<measurement>-<instant>` and, in one transaction, writes each old tag into
+its field where the field is empty, keeps one row of each new identity, the
+one the fold keeps, drops the old tags' columns and makes the primary key again
+of the time and every other column it had. Before the commit the table is held
+to the copy: one row for each new identity the copy holds, or the transaction
+is undone. Every comparison of an old tag and every joined value says `COLLATE
+"C"`, since the database's default collation does not order logins bytewise as
+the other stores do: **measured against PostgreSQL 18.6** with `en_US.utf8`,
+`Zed` and `abc` order the other way round under it. The SQL file gets one `DO`
+block that does the same wherever it is replayed, holds every statement to the
+measurement, and does nothing where the table, or every old tag's column, is
+not there. Until the table is reshaped the sink is handed each old tag back
+from its field, so the table takes the rows keyed as it is.
 
 ## TimescaleDB
 
@@ -109,32 +319,51 @@ Nothing in the dashboard changes.
 
 <Steps>
 
-1. Point the sink at a file, or at standard output for a direct pipe.
+1. Choose the sink. The one that connects needs `sinks.postgres.dsn` and a
+   database this machine can reach, and declares its tables on its first
+   write. The file sink needs `sinks.sql.path`, a file or `-` for standard
+   output.
 
-2. Load it.
+2. With the file sink, load what it wrote. The connecting sink has nothing to
+   load.
 
-    ```sh
-    psql "$DATABASE_URL" -f /var/lib/ghchronicle/points.sql
-    ```
+   ```sh
+   psql "$DATABASE_URL" -f /var/lib/ghchronicle/points.sql
+   ```
 
-    Or, for the streaming arrangement, run the collector with `-once` from a
-    scheduler and pipe it straight in.
+   Or, for the streaming arrangement, run the collector with `-once` from a
+   scheduler and pipe it straight in.
 
 3. Point Grafana's PostgreSQL datasource at the database and import
-    `ghchronicle-postgres.json`.
+   `ghchronicle-postgres.json`, or, with the connecting sink, let
+   `-publish-dashboard` make the datasource out of the DSN and publish the
+   dashboard.
 
-    ```sql
-    SELECT time, "count" FROM gh_traffic WHERE kind = 'views' AND repo = $repo
-    ```
+   ```sql
+   SELECT time, "count" FROM gh_traffic WHERE kind = 'views' AND repo = $repo
+   ```
 
 </Steps>
 
 `dashboards/ghchronicle-postgres.json` has the same {stats.panels} panels as the InfluxDB
 one, with every query translated to PostgreSQL against this schema.
 
+The translation compares text by its bytes, as InfluxDB does: every text
+column a query sorts by, or takes the least or the greatest of, carries
+`COLLATE "C"`. Left to the database, the order is its collation's, and on a
+PostgreSQL built on glibc whose database was created under a locale such as
+`en_US.UTF-8` that one sets case and punctuation aside on its first pass.
+**Measured against PostgreSQL 18.6 on Debian**, whose database is created as
+`en_US.utf8`: before this, "(ghost)" sorted after "alice" and "VALID" after
+"unsigned", and three panels listed their rows in another order than the
+InfluxDB dashboard. The Alpine image agreed only because musl compares bytes
+whatever the locale is called. Nothing changes in the database: its columns
+keep the collation they were created with, and only the dashboard's queries say
+how to compare.
+
 ## Where to go next
 
-- [Choosing a store](/ghchronicle/sinks/) compares PostgreSQL with the other nine,
+- [Choosing a store](/ghchronicle/sinks/) compares PostgreSQL with the others,
   and holds the write ledger every one of them shares.
 - [The dashboards](/ghchronicle/dashboards/) says which of the five is drawn
   against which store, and what a panel a store cannot answer becomes.

@@ -65,8 +65,9 @@ ghchronicle -setup
 ```
 
 Pide un token y dónde van los números, comprueba cada respuesta contra aquello
-que nombra, y escribe un `config.yaml` en `%APPDATA%\ghchronicle` y, si lo
-quieres, una tarea programada que registras con `schtasks`.
+que nombra, y escribe un `config.yaml` en `%APPDATA%\ghchronicle`, las
+credenciales a su lado en `ghchronicle.env` y, si la quieres, una tarea
+programada que registras con `schtasks`: [la tarea que escribe](#la-tarea-que-escribe--setup).
 
 ## Lo que cambia aquí
 
@@ -258,8 +259,9 @@ ghchronicle __VERSION__ (commit <commit>, built <date>)
 
 ## El token, y el resto del entorno
 
-Cada `${VAR}` del fichero de configuración se lee del entorno cuando arranca el
-proceso, así que el token nunca tiene que estar en el fichero.
+Un `${VAR}` en una credencial, una dirección o una ruta de fichero de la
+configuración se lee del entorno cuando arranca el proceso, así que el token
+nunca tiene que estar en el fichero.
 
 <Tabs syncKey="windows-shell">
   <TabItem label="PowerShell">
@@ -291,6 +293,17 @@ proceso, así que el token nunca tiene que estar en el fichero.
   servicio de la máquina: prefiere el ámbito de usuario y una tarea que corra
   como ese usuario.
 </Aside>
+
+O guárdalas en un fichero, que es lo que hace `-setup`: líneas `NOMBRE=valor`
+en UTF-8, que se le pasan al binario con
+[`-env-file`](/ghchronicle/es/reference/cli/#el-fichero-de-credenciales), que
+las lee antes que la configuración y deja como está cualquier variable que ya
+tenga valor. Go no puede darle un modo a un fichero en Windows, así que
+ciérralo tú: Propiedades, Seguridad, y quita todas las cuentas menos la tuya.
+
+```powershell
+ghchronicle -config "$env:APPDATA\ghchronicle\config.yaml" -env-file "$env:APPDATA\ghchronicle\ghchronicle.env" -once
+```
 
 ## Ejecutarlo una vez
 
@@ -378,8 +391,9 @@ programada, y tiene dos formas.
     registrada sin ninguna duración.
 
     Esta forma trae dos condiciones, y ninguna es la de cron. Una tarea horaria
-    da a todas las familias una cadencia horaria como mucho, así que el ritmo
-    de quince minutos de `actions` se pierde, que es el mismo cambio que
+    da a todas las familias una cadencia horaria como mucho, así que las cinco
+    que corren cada quince minutos, `actions`, `events`, `notifs`, `activity`
+    y `ratelimit`, corren cuatro veces menos, que es el mismo cambio que
     [hace cron en Linux](/ghchronicle/es/install/systemd/#cron-en-vez-de-un-servicio).
     Y aquí `Register-ScheduledTask` no nombra ni `-User` ni `-Principal`, así
     que la tarea queda registrada con la cuenta que la crea y con el tipo de
@@ -418,6 +432,11 @@ Start-ScheduledTask -TaskName ghchronicle
 Get-ScheduledTaskInfo -TaskName ghchronicle   # última ejecución, último resultado
 ```
 
+Con las credenciales en un fichero y no en el registro, añade
+`-env-file "C:\ProgramData\ghchronicle\ghchronicle.env"` a `-Argument` en
+cualquiera de las dos formas: una tarea no le da al programa más entorno que el
+de la cuenta.
+
 `Stop-ScheduledTask` termina el proceso en vez de pedirle que acabe: es
 `taskkill /F` con otro nombre, y no cierra ningún destino al salir. En la forma
 con temporizador no hay nada que parar, que es buena parte de por qué es la
@@ -429,9 +448,32 @@ mejor opción por omisión.
   descarta, y `Get-ScheduledTaskInfo` informa solo del código de salida.
 </Aside>
 
+### La tarea que escribe `-setup`
+
+`-setup` escribe la forma que corre todo el tiempo como un fichero XML,
+`%APPDATA%\ghchronicle\ghchronicle-task.xml`, en el UTF-16 que nombra su
+declaración, y dice las dos órdenes que la registran y la arrancan:
+
+```powershell
+schtasks /create /tn ghchronicle /xml "$env:APPDATA\ghchronicle\ghchronicle-task.xml"
+schtasks /run /tn ghchronicle
+```
+
+Arranca cuando inicias sesión y corre como tú, solo mientras tienes la sesión
+iniciada, con `-config` y `-env-file` nombrando los dos ficheros de al lado;
+se vuelve a arrancar un minuto después de fallar, tres veces, y la batería ni
+le impide arrancar ni la para. Hasta la 2.8.x la tarea no nombraba ningún
+fichero de credenciales, así que solo tenía token si la cuenta tenía uno
+puesto; arrancaba con el sistema, que según Microsoft necesita un
+administrador para registrarse; y su fichero declaraba UTF-16 mientras se
+escribía con un byte por carácter. Cada cambio se comprueba en un runner de
+Windows registrando la tarea y borrándola después, con la cuenta del runner,
+que es administradora: si una cuenta que no lo es puede registrarla no se ha
+probado.
+
 ## Compilarlo desde fuente
 
-Go 1.27.1 o más nuevo, que es la versión que declara `go.mod`. `CGO_ENABLED=0`
+Go 1.27.5 o más nuevo, que es la versión que declara `go.mod`. `CGO_ENABLED=0`
 quiere decir sin MSVC, sin MinGW y sin SDK de Windows.
 
 <Tabs syncKey="windows-source">
@@ -478,22 +520,32 @@ fichero en absoluto.
 | Fichero           | Para una tarea de máquina     | Para una cuenta                |
 | ----------------- | ----------------------------- | ------------------------------ |
 | Configuración     | `C:/ProgramData/ghchronicle/` | `${LOCALAPPDATA}/ghchronicle/` |
-| Estado y registro | `C:/ProgramData/ghchronicle/` | `${LOCALAPPDATA}/ghchronicle/` |
+| Estado, registro, caché | `C:/ProgramData/ghchronicle/` | `${LOCALAPPDATA}/ghchronicle/` |
 | Log               | `C:/ProgramData/ghchronicle/` | `${LOCALAPPDATA}/ghchronicle/` |
 
 `${LOCALAPPDATA}` se escribe así porque `${VAR}` es la única forma que el
-colector expande, desde el entorno, al arrancar el proceso. `%VAR%` es una
-notación del intérprete y para el fichero no significa nada: un
-`%LOCALAPPDATA%` copiado dentro del YAML te da un directorio llamado
-literalmente `%LOCALAPPDATA%`, al lado de donde la tarea estuviera trabajando.
-Son `%LOCALAPPDATA%` en `cmd` y `$env:LOCALAPPDATA` en PowerShell los que crean
-el directorio en primer lugar.
+colector expande, desde el entorno, al arrancar el proceso, y lo hace en
+`state_file`, `sinks.dedupe_file` y `log.file` desde la 2.6.1. Una versión
+anterior no expande ninguna ruta, y lee `${LOCALAPPDATA}/ghchronicle/state.json`
+como un directorio llamado literalmente `${LOCALAPPDATA}`; con una de esas,
+escribe la ruta entera. `%VAR%` es una notación del intérprete y para el
+fichero no significa nada: un `%LOCALAPPDATA%` copiado dentro del YAML te da un
+directorio llamado literalmente `%LOCALAPPDATA%`, al lado de donde la tarea
+estuviera trabajando. Son `%LOCALAPPDATA%` en `cmd` y `$env:LOCALAPPDATA` en
+PowerShell los que crean el directorio en primer lugar.
+
+La ruta de la propia configuración es la excepción de la tabla: se da en la
+línea de órdenes, donde el colector no expande nada, así que el `-config` de
+una tarea programada la nombra entera,
+`C:\Users\tu\AppData\Local\ghchronicle\config.yaml`.
 
 Un directorio bajo `C:\ProgramData` lo puede escribir quien lo creó y lo puede
 leer todo el mundo, así que créalo elevado y luego concede escritura a la
-cuenta con la que corre la tarea. El fichero de estado y su registro de
-escrituras son los dos que el colector reescribe en cada pasada; si uno de
-ellos está marcado como de solo lectura el colector quita ese atributo él
-mismo, porque NTFS se niega a reemplazar un fichero de solo lectura incluso
-cuando se le pide reemplazarlo, y una pasada no debería fallar por una
-propiedad de fichero.
+cuenta con la que corre la tarea. Deja escribibles el fichero de estado y el
+fichero de caché que hay a su lado. El colector reemplaza los dos escribiendo
+un fichero nuevo y renombrándolo sobre el viejo, y NTFS se niega a reemplazar
+un fichero de solo lectura incluso cuando se le pide reemplazarlo, así que un
+fichero de estado de solo lectura deja de guardarse y cada pasada avisa
+`state not saved`. El registro de escrituras y los ficheros rotados del
+destino de fichero son los dos a los que quita ese atributo él mismo, y una
+pasada no falla por ellos.

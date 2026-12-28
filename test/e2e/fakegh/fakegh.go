@@ -21,6 +21,9 @@
 //   - "@WEEK_EPOCH_n@" becomes the Unix second of Sunday 00:00 UTC n weeks
 //     before the current week's, which is how the daily star history labels
 //     its weeks; see weekEpochMarker.
+//   - "@PAGES_SITE@" becomes the address of a TLS server that stands for the
+//     host of the Pages site, which the inventory family shakes hands with
+//     for the certificate it serves; see PagesSite.
 //
 // It prices what it answers the way api.github.com does, so a suite can say
 // what a sweep cost and hold the number: every REST fixture carries one ETag,
@@ -41,10 +44,12 @@
 package fakegh
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -68,6 +73,21 @@ const (
 	repoPath = "/repos/octocat/hello-world"
 )
 
+// Org is the organization a config lists in targets.orgs: one the account
+// owns, so every part of gh_org answers, with no repositories of its own and
+// a bill of its own.
+const (
+	Org     = "octo-org"
+	orgPath = "/orgs/" + Org
+)
+
+// AccountID and OrgID are the GitHub ids of Login and Org, which the start
+// check asks for and GET /user/{id} and /organizations/{id} answer.
+const (
+	AccountID = 583231
+	OrgID     = 9919
+)
+
 // The two answers that are not a fixture. emptyPage is a page past the first:
 // an empty JSON array, which is how the real API ends a paginated walk.
 // graphQLUnknown is a query no marker matches, which GraphQL reports as a
@@ -82,51 +102,150 @@ const graphQLNoFixture = `{"errors":[{"type":"UNKNOWN","message":"no fixture for
 
 // rest maps a request path to the fixture that answers it.
 var rest = map[string]string{
-	"/user/repos":                                   "user_repos.json",
-	repoPath:                                        "repo.json",
-	repoPath + "/traffic/views":                     "traffic_views.json",
-	repoPath + "/traffic/clones":                    "traffic_clones.json",
-	repoPath + "/traffic/popular/referrers":         "traffic_referrers.json",
-	repoPath + "/traffic/popular/paths":             "traffic_paths.json",
-	repoPath + "/languages":                         "repo_languages.json",
-	repoPath + "/community/profile":                 "repo_community.json",
-	repoPath + "/topics":                            "repo_topics.json",
-	repoPath + "/releases":                          "releases.json",
-	repoPath + "/stargazers":                        "stargazers_page1.json",
-	repoPath + "/stargazers/history":                "stargazers_history.json",
-	repoPath + "/actions/runs/1000163135/jobs":      "actions_jobs.json",
-	repoPath + "/actions/runs/1000163134/jobs":      "actions_jobs_failed.json",
-	repoPath + "/actions/cache/usage":               "actions_cache.json",
-	repoPath + "/actions/artifacts":                 "artifacts.json",
-	repoPath + "/actions/workflows":                 "workflows.json",
-	repoPath + "/dependabot/alerts":                 "dependabot_alerts.json",
-	repoPath + "/code-scanning/alerts":              "code_scanning_alerts.json",
-	repoPath + "/code-scanning/analyses":            "code_scanning_analyses.json",
-	repoPath + "/stats/participation":               "stats_participation.json",
-	repoPath + "/stats/punch_card":                  "stats_punch_card.json",
-	repoPath + "/activity":                          "repo_activity.json",
-	repoPath + "/forks":                             "forks.json",
-	repoPath + "/hooks":                             "hooks.json",
-	repoPath + "/hooks/12345678/deliveries":         "hook_deliveries.json",
-	repoPath + "/rulesets":                          "rulesets.json",
-	repoPath + "/rulesets/21/history":               "ruleset_history.json",
-	repoPath + "/rulesets/22/history":               "ruleset_history_single.json",
-	repoPath + "/actions/permissions/workflow":      "actions_permissions_workflow.json",
-	repoPath + "/actions/secrets":                   "actions_secrets.json",
-	repoPath + "/dependabot/secrets":                "dependabot_secrets.json",
-	repoPath + "/code-scanning/default-setup":       "code_scanning_setup.json",
-	repoPath + "/environments":                      "environments.json",
-	repoPath + "/keys":                              "deploy_keys.json",
-	"/users/octocat/events":                         "events.json",
-	"/notifications":                                "notifications.json",
-	"/users/octocat/settings/billing/usage":         "billing_usage.json",
-	"/user/packages/container/ghchronicle/versions": "package_versions.json",
+	"/user/repos":                              "user_repos.json",
+	repoPath:                                   "repo.json",
+	repoPath + "/traffic/views":                "traffic_views.json",
+	repoPath + "/traffic/clones":               "traffic_clones.json",
+	repoPath + "/traffic/popular/referrers":    "traffic_referrers.json",
+	repoPath + "/traffic/popular/paths":        "traffic_paths.json",
+	repoPath + "/languages":                    "repo_languages.json",
+	repoPath + "/community/profile":            "repo_community.json",
+	repoPath + "/topics":                       "repo_topics.json",
+	repoPath + "/releases":                     "releases.json",
+	repoPath + "/stargazers":                   "stargazers_page1.json",
+	repoPath + "/stargazers/history":           "stargazers_history.json",
+	repoPath + "/actions/runs/1000163135/jobs": "actions_jobs.json",
+	repoPath + "/actions/runs/1000163134/jobs": "actions_jobs_failed.json",
+	repoPath + "/actions/runs/1000163136/jobs": "actions_jobs_twin.json",
+	// A fork's pull request nobody approved, which GitHub expired after 30
+	// days of waiting as a failure that ran no job: microsoft/vscode run
+	// 42569215048 answered this listing with total_count 0 (2026-12-09).
+	repoPath + "/actions/runs/1000163137/jobs": "actions_jobs_none.json",
+	// A workflow file GitHub could not start lists no job, and it is a
+	// failure, never jobless, which only a failure is: the suite holds the
+	// success rate of every store to counting it and the timeout below. The
+	// timeout's one job waited 35 seconds for a runner, the median of the
+	// other waits: a wait of 15 left an even count whose two middle values
+	// were 30 and 35, which the SQL stores' Queue wait read as 32.5 and
+	// Graphite's as 30.
+	repoPath + "/actions/runs/1000163138/jobs": "actions_jobs_none.json",
+	repoPath + "/actions/runs/1000163139/jobs": "actions_jobs_timed_out.json",
+	// The jobs of WaitingRun once approved: GitHub lists only the attempt
+	// that ran, the second.
+	repoPath + "/actions/runs/1000163140/jobs": "actions_jobs_approved.json",
+	repoPath + "/actions/cache/usage":          "actions_cache.json",
+	repoPath + "/actions/caches":               "actions_caches.json",
+	repoPath + "/actions/artifacts":            "artifacts.json",
+	repoPath + "/actions/workflows":            "workflows.json",
+	repoPath + "/dependabot/alerts":            "dependabot_alerts.json",
+	repoPath + "/security-advisories":          "repo_advisories.json",
+	// The reported family's candidates: someone/elsewhere is named by an
+	// inbox thread, the search and the contributions, someone/credited by
+	// the global database alone.
+	"/advisories": "global_advisories.json",
+	"/repos/someone/elsewhere/security-advisories": "reported_advisories.json",
+	"/repos/someone/credited/security-advisories":  "reported_advisories.json",
+	// The temporary private fork of the third, where octocat sent two fixes.
+	"/repos/someone/elsewhere-ghsa-e2e0-bbbb-0003/pulls": "advisory_fork_pulls.json",
+	repoPath + "/code-scanning/alerts":                   "code_scanning_alerts.json",
+	repoPath + "/code-scanning/analyses":                 "code_scanning_analyses.json",
+	// One open alert, found in two places, and one resolved; route() answers
+	// the list as GitHub does, see secretAlertsAnswer.
+	repoPath + "/secret-scanning/alerts":             secretAlertsFixture,
+	repoPath + "/secret-scanning/alerts/2/locations": "secret_scanning_locations.json",
+	// The two settings that are endpoints of their own. Without them the
+	// suites write unavailable, which would hide a broken enabled path.
+	repoPath + "/private-vulnerability-reporting": "private_vulnerability_reporting.json",
+	repoPath + "/immutable-releases":              "immutable_releases.json",
+	repoPath + "/stats/participation":             "stats_participation.json",
+	repoPath + "/stats/punch_card":                "stats_punch_card.json",
+	repoPath + "/contributors":                    "repo_contributors.json",
+	repoPath + "/activity":                        "repo_activity.json",
+	repoPath + "/forks":                           "forks.json",
+	repoPath + "/hooks":                           "hooks.json",
+	repoPath + "/hooks/12345678/deliveries":       "hook_deliveries.json",
+	repoPath + "/rulesets":                        "rulesets.json",
+	repoPath + "/rulesets/21/history":             "ruleset_history.json",
+	repoPath + "/rulesets/22/history":             "ruleset_history_single.json",
+	repoPath + "/rulesets/21/history/48940500":    "ruleset_version_48940500.json",
+	repoPath + "/rulesets/21/history/45163272":    "ruleset_version_45163272.json",
+	repoPath + "/rulesets/21/history/36188810":    "ruleset_version_36188810.json",
+	repoPath + "/rulesets/22/history/49010001":    "ruleset_version_49010001.json",
+	repoPath + "/rulesets/rule-suites/5462078537": "rule_suite_5462078537.json",
+	repoPath + "/rulesets/rule-suites/5277256979": "rule_suite_5277256979.json",
+	repoPath + "/rulesets/rule-suites/5501234567": "rule_suite_5501234567.json",
+	repoPath + "/rulesets/rule-suites/5501234568": "rule_suite_5501234568.json",
+	repoPath + "/actions/permissions/workflow":    "actions_permissions_workflow.json",
+	repoPath + "/actions/policies":                "actions_policies.json",
+	repoPath + "/actions/policies/27121":          "actions_policy_27121.json",
+	repoPath + "/actions/secrets":                 "actions_secrets.json",
+	repoPath + "/dependabot/secrets":              "dependabot_secrets.json",
+	repoPath + "/code-scanning/default-setup":     "code_scanning_setup.json",
+	repoPath + "/environments":                    "environments.json",
+	repoPath + "/environments/production/secrets": "environment_secrets.json",
+	repoPath + "/pages":                           "pages.json",
+	repoPath + "/keys":                            "deploy_keys.json",
+	// The token's own account, which the account family reads its follow
+	// count and its private numbers from.
+	"/user": "user.json",
+	// The account and the organization by id, which is how a renamed
+	// configured login is followed: GitHub keeps no redirect from a login.
+	"/user/583231":                                      "user.json",
+	"/organizations/9919":                               "org.json",
+	"/users/octocat/events":                             "events.json",
+	"/notifications":                                    "notifications.json",
+	"/users/octocat/settings/billing/usage":             "billing_usage.json",
+	"/organizations/" + Org + "/settings/billing/usage": "billing_usage_org.json",
+	// Asked about each day the bill above charged AI credits on.
+	"/users/octocat/settings/billing/ai_credit/usage":             "ai_credit_usage.json",
+	"/organizations/" + Org + "/settings/billing/ai_credit/usage": "ai_credit_usage_org.json",
+	// And about each day it charged premium requests on.
+	"/users/octocat/settings/billing/premium_request/usage":             "premium_request_usage.json",
+	"/organizations/" + Org + "/settings/billing/premium_request/usage": "premium_request_usage_org.json",
+	"/organizations/" + Org + "/settings/billing/budgets":               "org_budgets.json",
+	orgPath:                            "org.json",
+	orgPath + "/repos":                 emptyPage,
+	orgPath + "/members":               "org_members.json",
+	orgPath + "/teams":                 "org_teams.json",
+	orgPath + "/outside_collaborators": emptyPage,
+	orgPath + "/invitations":           emptyPage,
+	orgPath + "/projectsV2":            emptyPage,
+	orgPath + "/properties/schema":     emptyPage,
+	orgPath + "/hooks":                 emptyPage,
+	orgPath + "/installations":         "org_installations.json",
+	orgPath + "/actions/runners":       "org_runners.json",
+	orgPath + "/actions/secrets":       "org_secrets.json",
+	orgPath + "/actions/variables":     "org_variables.json",
+	orgPath + "/copilot/billing":       "org_copilot.json",
+	orgPath + "/actions/cache/usage":   "org_cache_usage.json",
+	orgPath + "/dependabot/secrets":    "org_dependabot_secrets.json",
+	// The policy, every part as kleidos-dev answered it on 2026-12-14, the
+	// allowed actions selected so the part only that asks for is asked too.
+	orgPath + "/actions/permissions":                                 "org_actions_permissions.json",
+	orgPath + "/actions/permissions/selected-actions":                "org_selected_actions.json",
+	orgPath + "/actions/permissions/workflow":                        "org_workflow_permissions.json",
+	orgPath + "/actions/permissions/artifact-and-log-retention":      "org_retention.json",
+	orgPath + "/actions/permissions/fork-pr-contributor-approval":    "org_fork_approval.json",
+	orgPath + "/actions/permissions/fork-pr-workflows-private-repos": "org_fork_private.json",
+	orgPath + "/code-security/configurations/defaults":               "org_security_defaults.json",
+	orgPath + "/dependabot/repository-access":                        "org_dependabot_access.json",
+	orgPath + "/settings/immutable-releases":                         "org_immutable_releases.json",
+	// How many repositories each installation of org_installations.json
+	// reaches.
+	"/user/installations/184747537/repositories":     "installation_repositories_selected.json",
+	"/user/installations/189050968/repositories":     "installation_repositories_all.json",
+	"/user/packages/container/ghchronicle/versions":  "package_versions.json",
+	orgPath + "/packages/container/widgets/versions": "org_package_versions.json",
+	// Copilot's cloud agent tasks, charged to mission_control.
+	"/agents/tasks":                  "agent_tasks.json",
 	"/gists":                         "gists.json",
 	"/users/octocat/social_accounts": "social_accounts.json",
 	"/user/starred":                  "user_starred.json",
 	"/search/issues":                 "search_issues.json",
 	"/search/commits":                "search_commits.json",
 	"/storage/2000000011.txt":        "job_log.txt",
+	repoPath + "/commits/HEAD":       "commit_head.txt",
+	sbomStorage:                      "sbom_report.json",
 	// The profile page beside the API: the one family no API answers reads
 	// its badges off it. Off every bucket, like storage.
 	profilePage: "achievements_page.html",
@@ -140,40 +259,96 @@ const profilePage = "/" + Login
 // storage, which the collector following it is part of what the suites prove.
 const jobLogPath = repoPath + "/actions/jobs/2000000011/logs"
 
+// The two calls behind the dependency photograph, and the storage the second
+// redirects to. GitHub makes a report of its own for every generate-report,
+// answers fetch-report 202 until that report is built, and then redirects.
+const (
+	sbomPath    = repoPath + "/dependency-graph/sbom"
+	sbomStorage = storagePrefix + "sbom_report.json"
+)
+
 // graphQL picks a fixture from the query text, first marker wins.
 //
 // Order matters: the history query also mentions the calendar, the creation
 // probe is a subset of the account query, and the totals fragment mentions
 // pullRequests( as well.
 //
-// The three fragment names below are matched first because a fragment name
-// cannot appear in any other query, so they can neither be shadowed nor shadow
-// anything.
+// The fragment names below are matched first because a fragment name cannot
+// appear in any other query, so they can neither be shadowed nor shadow
+// anything. The archived fragment has to be: it carries the lifetime counts,
+// pullRequests( among them, and would otherwise be answered with pull
+// requests.
 var graphQL = []struct{ marker, fixture string }{
+	// Which account each configured login is, asked once a process. Named,
+	// since it asks user(login:) as the account query does.
+	{"query accountCheck(", "graphql_account_check.json"},
+	{"fragment archived on Repository", "graphql_repo_archived.json"},
 	{"fragment branchInventory on Repository", "graphql_branches.json"},
+	// The page after the first ends every list it is asked for, since a
+	// repository whose deployments no store holds with their statuses yet
+	// is walked to the end of its list on a sweep too, and the first page
+	// says there is more. Before the fragments, which every page spells.
+	{`after: "deploy-cursor-1"`, "graphql_deployments_page2.json"},
 	{"fragment deploypage on DeploymentConnection", "graphql_deployments.json"},
+	// A repository that has never deployed is asked without its statuses,
+	// and the collector reads none of what this answers.
+	{"fragment deploypagebare on DeploymentConnection", "graphql_deployments.json"},
 	{"fragment policyfiles on Repository", "graphql_policy_files.json"},
 	{"fragment audience on Repository", "graphql_audience.json"},
-	{"repositoryDiscussionComments", "graphql_discussion_comments.json"},
+	// The movement query asks each repository for its newest pull request,
+	// so it spells the pull request query's marker too. It answers with the
+	// newest dates the fixtures behind the three families it stands in for
+	// carry: the head of graphql_commits_page1.json, the issue opened a day
+	// ago, and the review comment left on the open pull request later that
+	// morning.
+	{"fragment moved on Repository", "graphql_moved.json"},
+	// The accepted answers the outbound family remembers and the list no
+	// longer names, asked by id. Only a state file seeded with such ids asks
+	// it: the comment AnswerTakenBack, its answer taken back, and
+	// AnswerDeleted, which GitHub serves nowhere, in that order.
+	{"nodes(ids:", "graphql_discussion_nodes.json"},
 	// The two queries of the achievements family are named, so the name is
-	// the marker: the counts also search ISSUE and the walk also pages a
-	// search, and neither may fall through to those.
+	// the marker: the counts also search ISSUE and ask how many accepted
+	// answers there are, and the walk also pages a search, and neither may
+	// fall through to those.
 	{"query achievementCounts(", "graphql_achievement_counts.json"},
 	{"query coauthoredPulls(", "graphql_coauthored_pulls.json"},
+	// The accepted answers are the comments connection filtered, so the
+	// filter is the marker, and it has to come before the connection's.
+	{"onlyAnswers: true", "graphql_discussion_answers.json"},
+	{"repositoryDiscussionComments", "graphql_discussion_comments.json"},
+	// The discussions the account opened anywhere, which the outbound family
+	// keeps where the configuration collects nothing. Before the
+	// repository's "discussions(", which the capital D keeps it from
+	// spelling anyway.
+	{"repositoryDiscussions(first:", "graphql_discussions_elsewhere.json"},
 	{"issueComments(", "graphql_issue_comments.json"},
 	// The account query mentions starredRepositories too, as a count; the
 	// argument list is what only the starred walk carries. Likewise the
 	// totals counters search ISSUE as well, with no page: the page size is
 	// what only an outbound search carries.
 	{"starredRepositories(first:", "graphql_starred.json"},
-	{"search(type: ISSUE, first: 100", "graphql_search_issues.json"},
+	// The reported family's two queries ask for nothing but repository
+	// names, which is what tells them from every other search.
+	{"... on Issue { repository { nameWithOwner } }", "graphql_reported_search.json"},
+	{"repositoriesContributedTo(", "graphql_contributed.json"},
+	{"search(type: ISSUE, first: $first", outboundSearchFixture},
 	{"search(type: REPOSITORY", "graphql_search_counts.json"},
 	{"fragment totals on Repository", "graphql_repo_totals.json"},
 	{"fragment detail on Repository", "graphql_repo_detail.json"},
+	// The account's shades ask each calendar year by its range, as the
+	// history query does, so the operation's name is the marker and has to
+	// come before the history's.
+	{"query contributionShades(", "graphql_contribution_shades.json"},
+	// The account query asks its commit days and creations of a range too,
+	// and so does the page after a busy repository's first hundred days,
+	// so both are told from the history query by their names.
+	{"query commitPages(", "graphql_commit_pages.json"},
+	{"query account(", "graphql_account.json"},
 	{"contributionsCollection(from:", "graphql_history.json"},
 	{"user(login: $login) { createdAt } }", "graphql_created_at.json"},
 	{"contributionCalendar", "graphql_account.json"},
-	{"pullRequests(", "graphql_pulls.json"},
+	{"pullRequests(", pullsFixture},
 	{"discussions(", "graphql_discussions.json"},
 	{"history(", "graphql_commits_page1.json"},
 	{"milestones(", "graphql_planning.json"},
@@ -200,6 +375,9 @@ type Request struct {
 type Server struct {
 	tb  testing.TB
 	srv *httptest.Server
+	// storage is the object storage, on a host of its own as GitHub's is: a
+	// redirect that stays on the API keeps the token.
+	storage *httptest.Server
 	// bodies is the fixture directory, read once at start-up and keyed by file
 	// name. Nothing here opens a file named by a request: the names come from
 	// the directory, and a request only ever looks one up.
@@ -221,11 +399,21 @@ type Server struct {
 	// sweep's cost can be read the way it is read against api.github.com:
 	// from the answers, never by subtracting two readings.
 	used map[string]int
+	// reports is how often each SBOM report was asked after, by its id. The
+	// first ask is answered 202, which is what makes the collector wait.
+	reports map[string]int
+	// renamed is the name hello-world is served under since Rename, empty
+	// while it has its own.
+	renamed string
+	// taken is each name answered as another repository's: see TakeName.
+	taken map[string]int64
+	// approval is what has become of WaitingRun: see SetApproval.
+	approval Approval
 }
 
 // budgets is the limit of each bucket the fake prices. Search has its own
 // small budget, and the collector scales its reserve to it.
-var budgets = map[string]int{"core": 5000, "graphql": 5000, "search": 30}
+var budgets = map[string]int{"core": 5000, "graphql": 5000, "search": 30, "dependency_sbom": 100, "mission_control": 60}
 
 // New starts a fake serving the fixtures in dir, which is testdata relative to
 // the calling suite's own directory. It stops when the test ends.
@@ -251,11 +439,13 @@ func New(tb testing.TB, dir string, overlays ...string) *Server {
 	}
 	s := &Server{
 		tb: tb, bodies: bodies, used: map[string]int{},
-		perRepo: len(overlays) > 0, failing: map[string]int{},
+		perRepo: len(overlays) > 0, failing: map[string]int{}, reports: map[string]int{},
 		now: func() time.Time { return time.Now().UTC() },
 	}
 	s.srv = httptest.NewServer(http.HandlerFunc(s.serve))
 	tb.Cleanup(s.srv.Close)
+	s.storage = httptest.NewServer(http.HandlerFunc(s.serve))
+	tb.Cleanup(s.storage.Close)
 	return s
 }
 
@@ -311,8 +501,16 @@ func (s *Server) Requests() []Request {
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
+	asked := r.URL.Path
+	r, moved := s.underItsName(r)
 	bucket := bucketOf(r.URL.Path)
-	a := s.answer(r, body)
+	var a answer
+	if moved {
+		a = s.movedPermanently(r)
+	} else {
+		a = s.answer(r, body)
+	}
+	a = s.renamedAnswer(a)
 	// A validator that still names the fixture the request would be served
 	// is answered 304 with no body, as GitHub does, and is charged nothing.
 	// The ETag is per fixture and not per rendering, so the tokens a fixture
@@ -325,12 +523,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.used[bucket] += a.cost
 	used := s.used[bucket]
 	s.requests = append(s.requests, Request{
-		Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Auth: r.Header.Get("Authorization"),
+		Method: r.Method, Path: asked, Query: r.URL.RawQuery, Auth: r.Header.Get("Authorization"),
 		Status: a.status, Cost: a.cost, GraphQL: a.graphQL,
 	})
 	s.mu.Unlock()
 
-	soon := time.Now().UTC().Add(time.Hour)
+	soon := resetAt
 	if a.graphQL != "" && strings.Contains(a.graphQL, ghapi.RateLimitAlias) {
 		a.body = withBudget(a.body, used, soon)
 	}
@@ -351,6 +549,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if a.location != "" {
 		h.Set("Location", a.location)
 	}
+	if a.retryAfter != "" {
+		h.Set("Retry-After", a.retryAfter)
+	}
 	if a.contentType != "" {
 		h.Set("Content-Type", a.contentType)
 	}
@@ -358,29 +559,35 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(a.body)
 }
 
-// storagePrefix is where the job log redirect lands: object storage, which
-// is not api.github.com. It charges no bucket and carries neither the rate
-// headers nor a validator, and the client reads the budget off the redirect
-// on the way through rather than off this answer.
+// storagePrefix is where the job log and the SBOM report redirect to: object
+// storage, which is not api.github.com. It charges no bucket and carries
+// neither the rate headers nor a validator, and the client reads the budget
+// off the redirect on the way through rather than off this answer.
 const storagePrefix = "/storage/"
 
 // OffAPI says whether a path is served beside the API rather than by it:
-// the object storage a job log redirects to, and the public profile page the
-// achievements family reads. Neither is charged, validated, nor sent the
-// token, and the suites hold both to that.
+// the object storage a job log or a report redirects to, and the public
+// profile page the achievements family reads. Neither is charged, validated,
+// nor sent the token, and the suites hold both to that.
 func OffAPI(path string) bool {
 	return strings.HasPrefix(path, storagePrefix) || path == profilePage
 }
 
 // bucketOf names the budget a path is charged to, the way the client infers
-// it: GraphQL has its own, anything under /search has its own, everything
-// else on the API is core, and object storage is no bucket at all.
+// it: GraphQL has its own, anything under /search has its own, asking for an
+// SBOM report has its own, Copilot's agent tasks have theirs (mission_control),
+// everything else on the API is core, the fetching of
+// that report included, and object storage is no bucket at all.
 func bucketOf(path string) string {
 	switch {
 	case path == "/graphql":
 		return "graphql"
 	case strings.HasPrefix(path, "/search/"):
 		return "search"
+	case path == sbomPath+"/generate-report":
+		return "dependency_sbom"
+	case strings.HasPrefix(path, "/agents/"):
+		return "mission_control"
 	case OffAPI(path):
 		return ""
 	}
@@ -395,8 +602,9 @@ type answer struct {
 	body        []byte
 	// etag is the validator of the fixture behind the body, empty for an
 	// answer GitHub does not validate: a 404, a redirect, a GraphQL answer.
-	etag     string
-	location string
+	etag       string
+	location   string
+	retryAfter string
 	// cost is what the answer charges its bucket unless it becomes a 304.
 	cost int
 	// graphQL is the query text when the answer is to one, so the budget
@@ -420,17 +628,30 @@ func (s *Server) answer(r *http.Request, body []byte) answer {
 		}
 	}
 	if r.URL.Path == jobLogPath {
-		return answer{status: http.StatusFound, location: "/storage/2000000011.txt", cost: 1}
+		return answer{status: http.StatusFound, location: s.storage.URL + "/storage/2000000011.txt", cost: 1}
+	}
+	if a, ok := s.report(r.URL.Path); ok {
+		return a
+	}
+	if a, ok := s.waiting(r); ok {
+		return a
 	}
 	var query string
 	if r.URL.Path == "/graphql" {
 		query = graphQLQuery(body)
+		if followAlias.MatchString(query) {
+			return s.followed(query)
+		}
 	}
 	routed, repo := r, ""
 	if s.perRepo {
 		routed, repo = asHelloWorld(r)
 	}
-	switch name := route(routed, body); name {
+	name := route(routed, body)
+	if name == "" {
+		name = s.overlaidRoute(routed)
+	}
+	switch name {
 	case "":
 		return answer{
 			status: http.StatusNotFound, contentType: jsonType, cost: 1,
@@ -446,6 +667,10 @@ func (s *Server) answer(r *http.Request, body []byte) answer {
 		}
 		a := s.render(name)
 		a.graphQL = query
+		if name == outboundSearchFixture {
+			a.body = s.narrowSearch(a.body, graphQLVariable(body, "query"))
+		}
+		a.body = s.narrowed(name, query, r.URL.Query(), a.body)
 		switch {
 		case OffAPI(r.URL.Path):
 			// Off the API: nothing to charge and nothing to validate.
@@ -465,6 +690,52 @@ func (s *Server) answer(r *http.Request, body []byte) answer {
 	}
 }
 
+// overlaidRoute is the fixture of a path answered only when an overlay
+// carries it (see overlaid), or empty, a 404.
+func (s *Server) overlaidRoute(r *http.Request) string {
+	fixture, ok := overlaid[r.URL.Path]
+	if !ok || s.bodies[fixture] == nil {
+		return ""
+	}
+	if p := r.URL.Query().Get("page"); p != "" && p != "1" {
+		return emptyPage
+	}
+	return fixture
+}
+
+// report answers the two calls behind the dependency photograph, as measured
+// on api.github.com on 2026-12-02. The address of the report names that host
+// and not the fake's, which is what a client behind a proxy is handed too.
+func (s *Server) report(path string) (answer, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if path == sbomPath+"/generate-report" {
+		id := "report-" + strconv.Itoa(len(s.reports)+1)
+		s.reports[id] = 0
+		return answer{
+			status: http.StatusCreated, contentType: jsonType, cost: 1,
+			body: []byte(`{"sbom_url":"https://api.github.com` + sbomPath + "/fetch-report/" + id + `"}`),
+		}, true
+	}
+	id, ok := strings.CutPrefix(path, sbomPath+"/fetch-report/")
+	if !ok {
+		return answer{}, false
+	}
+	asked, made := s.reports[id]
+	switch {
+	case !made:
+		return answer{
+			status: http.StatusNotFound, contentType: jsonType, cost: 1,
+			body: []byte(`{"message":"SBOM report not found or has expired."}`),
+		}, true
+	case asked == 0:
+		s.reports[id]++
+		return answer{status: http.StatusAccepted, contentType: jsonType, cost: 1, body: []byte(`{}`), retryAfter: "1"}, true
+	default:
+		return answer{status: http.StatusFound, contentType: jsonType, cost: 1, body: []byte(`{}`), location: s.storage.URL + sbomStorage}, true
+	}
+}
+
 // graphQLQuery reads the query text out of a GraphQL request body.
 func graphQLQuery(body []byte) string {
 	var env struct {
@@ -474,6 +745,239 @@ func graphQLQuery(body []byte) string {
 		return ""
 	}
 	return env.Query
+}
+
+// graphQLVariable reads one string variable out of a GraphQL request body.
+func graphQLVariable(body []byte, name string) string {
+	var env struct {
+		Variables map[string]any `json:"variables"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return ""
+	}
+	v, _ := env.Variables[name].(string)
+	return v
+}
+
+// outboundSearchFixture answers the searches for the account's work in other
+// people's repositories. It holds every such item, and each search is served
+// the ones its qualifiers select; see narrowSearch.
+const outboundSearchFixture = "graphql_search_issues.json"
+
+// pullsFixture answers both reads of pull requests and issues: what moved, and
+// the day's read of every open item.
+const pullsFixture = "graphql_pulls.json"
+
+// narrowed is a fixture's body as GitHub answers the request's own filters:
+// the open items of the pulls answer to a query that asks for those alone,
+// and the secret scanning list as secretAlertsAnswer says.
+func (s *Server) narrowed(name, query string, q map[string][]string, body []byte) []byte {
+	switch {
+	case strings.HasSuffix(name, pullsFixture) && strings.Contains(query, "states: OPEN"):
+		return s.openOnly(body)
+	case strings.HasSuffix(name, secretAlertsFixture):
+		return secretAlertsAnswer(body, q)
+	}
+	return body
+}
+
+// secretAlertsFixture answers a repository's secret scanning alert list.
+const secretAlertsFixture = "secret_scanning_alerts.json"
+
+// Secret is the value the fake hands back as each alert's secret to a
+// request that does not hide it, as GitHub does; no suite may find it in a
+// store.
+const Secret = "ghp_FAKEGHSECRETTHATNOSTOREMAYHOLD000000" //nolint:gosec // made up, so a leak of it can be looked for
+
+// secretAlertsAnswer is the secret scanning list as GitHub answers it, which
+// the collector depends on in two ways: a `state` filters the alerts, and
+// each alert carries its secret unless the request says hide_secret=true. The
+// fixture is already in the order sort=updated&direction=desc asks for.
+func secretAlertsAnswer(body []byte, q map[string][]string) []byte {
+	var alerts []map[string]any
+	if err := json.Unmarshal(body, &alerts); err != nil {
+		return body
+	}
+	state, hidden := "", false
+	if v := q["state"]; len(v) > 0 {
+		state = v[0]
+	}
+	if v := q["hide_secret"]; len(v) > 0 {
+		hidden = v[0] == "true"
+	}
+	out := alerts[:0]
+	for _, a := range alerts {
+		if state != "" && a["state"] != state {
+			continue
+		}
+		if !hidden {
+			a["secret"] = Secret
+		}
+		out = append(out, a)
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return body
+	}
+	return b
+}
+
+// openOnly keeps the open pull requests and issues of a pulls answer, which
+// is what GitHub answers connections asked with states: OPEN. Served whole,
+// the day's read of every open item would write the closed ones as well, and
+// the suite could not tell a read that asks for the open items from one that
+// asks for everything.
+func (s *Server) openOnly(body []byte) []byte {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var env map[string]any
+	if err := dec.Decode(&env); err != nil {
+		s.tb.Errorf("%s is not a pulls answer: %v", pullsFixture, err)
+		return body
+	}
+	data, _ := env["data"].(map[string]any)
+	repo, _ := data["repository"].(map[string]any)
+	for _, conn := range []string{"pullRequests", "issues"} {
+		c, ok := repo[conn].(map[string]any)
+		if !ok {
+			continue
+		}
+		nodes, _ := c["nodes"].([]any)
+		kept := make([]any, 0, len(nodes))
+		for _, n := range nodes {
+			if node, _ := n.(map[string]any); node["state"] == "OPEN" {
+				kept = append(kept, n)
+			}
+		}
+		c["nodes"] = kept
+	}
+	out, err := json.Marshal(env)
+	if err != nil {
+		s.tb.Errorf("keeping the open items of %s: %v", pullsFixture, err)
+		return body
+	}
+	return out
+}
+
+// narrowSearch is an issue search's answer cut to the items its query
+// selects, by kind and by state, the way GitHub's search does.
+//
+// The collector runs five of these, one per kind and state, and writes each
+// item with the kind and the state of the search that found it. Until 2.6.2
+// the fake answered all five with every item, so a sweep wrote the merged pull
+// request five times, as an open issue among them, and the dashboards drew
+// those rows: two states of one item at one instant, which GitHub cannot
+// produce, read as a tie the SQL broke differently in each store.
+//
+// The count is the fixture's less what the qualifiers left out, so an overlay
+// that counts more than it serves, the way GitHub does past its thousandth
+// result, still does after narrowing. A qualifier that selects by state or
+// kind and is not one of those below fails the test rather than being read as
+// "everything", which is how the old answers stayed wrong unnoticed.
+func (s *Server) narrowSearch(body []byte, query string) []byte {
+	keep, ok := s.searchSelects(query)
+	if !ok {
+		return body
+	}
+	var env struct {
+		Data struct {
+			Search map[string]json.RawMessage `json:"search"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		s.tb.Errorf("%s is not a search answer: %v", outboundSearchFixture, err)
+		return body
+	}
+	var nodes []searchNode
+	var count int
+	if err := json.Unmarshal(env.Data.Search["nodes"], &nodes); err != nil {
+		s.tb.Errorf("the nodes of %s: %v", outboundSearchFixture, err)
+		return body
+	}
+	if err := json.Unmarshal(env.Data.Search["issueCount"], &count); err != nil {
+		s.tb.Errorf("the issueCount of %s: %v", outboundSearchFixture, err)
+		return body
+	}
+	kept := make([]searchNode, 0, len(nodes))
+	for _, n := range nodes {
+		if keep(n) {
+			kept = append(kept, n)
+		}
+	}
+	env.Data.Search["issueCount"] = json.RawMessage(strconv.Itoa(count - (len(nodes) - len(kept))))
+	raw, err := json.Marshal(kept)
+	if err != nil {
+		s.tb.Errorf("narrowing %s: %v", outboundSearchFixture, err)
+		return body
+	}
+	env.Data.Search["nodes"] = raw
+	out, err := json.Marshal(map[string]any{"data": env.Data})
+	if err != nil {
+		s.tb.Errorf("narrowing %s: %v", outboundSearchFixture, err)
+		return body
+	}
+	return out
+}
+
+// searchNode is one item of a search answer, kept whole so a narrowed answer
+// serves it exactly as the fixture spells it.
+type searchNode map[string]json.RawMessage
+
+// pull reports whether the item is a pull request. GitHub's own url for it
+// says so, and a pull request the fixture spells without mergedAt, one still
+// open, is still one.
+func (n searchNode) pull() bool {
+	var url string
+	_ = json.Unmarshal(n["url"], &url)
+	return strings.Contains(url, "/pull/")
+}
+
+// set reports whether a timestamp of the item is there: a closedAt or a
+// mergedAt that is null, or absent, is an item not yet closed or merged.
+func (n searchNode) set(key string) bool {
+	raw, ok := n[key]
+	return ok && string(raw) != "null"
+}
+
+// searchSelects is the test an item has to pass to be in the answer to query,
+// and false when the query names no kind or state at all, which is a search
+// the fake answers whole.
+func (s *Server) searchSelects(query string) (func(searchNode) bool, bool) {
+	var tests []func(searchNode) bool
+	for q := range strings.FieldsSeq(query) {
+		switch q {
+		case "is:pr", "type:pr":
+			tests = append(tests, searchNode.pull)
+		case "is:issue", "type:issue":
+			tests = append(tests, func(n searchNode) bool { return !n.pull() })
+		case "is:open":
+			tests = append(tests, func(n searchNode) bool { return !n.set("closedAt") })
+		case "is:closed":
+			tests = append(tests, func(n searchNode) bool { return n.set("closedAt") })
+		case "is:merged":
+			tests = append(tests, func(n searchNode) bool { return n.pull() && n.set("mergedAt") })
+		case "is:unmerged":
+			// Open or closed without a merge: GitHub's is:unmerged, which
+			// is why the collector pairs it with is:closed.
+			tests = append(tests, func(n searchNode) bool { return n.pull() && !n.set("mergedAt") })
+		default:
+			if strings.HasPrefix(q, "is:") || strings.HasPrefix(q, "type:") || strings.HasPrefix(q, "state:") {
+				s.tb.Errorf("the fake does not know the search qualifier %s in %q, so it cannot "+
+					"say which of its items the search selects", q, query)
+			}
+		}
+	}
+	if len(tests) == 0 {
+		return nil, false
+	}
+	return func(n searchNode) bool {
+		for _, test := range tests {
+			if !test(n) {
+				return false
+			}
+		}
+		return true
+	}, true
 }
 
 // etagOf is the validator of a fixture: a digest of the file as it is on
@@ -525,13 +1029,38 @@ func route(r *http.Request, body []byte) string {
 	case "/graphql":
 		return graphQLFixture(body)
 	case repoPath + "/actions/runs":
-		if q.Get("status") == "failure" {
+		switch q.Get("status") {
+		case "failure":
 			return "actions_runs_failed.json"
+		case "action_required":
+			// No run of the fixtures waits for approval unless a test says
+			// one does: see SetApproval.
+			return "actions_runs_none_waiting.json"
 		}
 		return "actions_runs.json"
 	case "/user/packages":
 		if q.Get("package_type") == "container" {
 			return "packages_container.json"
+		}
+		return emptyPage
+	case orgPath + "/packages":
+		// The organization's own package, attached to no repository, read
+		// by the profile family under user octo-org.
+		if q.Get("package_type") == "container" {
+			return "org_packages_container.json"
+		}
+		return emptyPage
+	case repoPath + "/rulesets/rule-suites":
+		// GitHub filters by result and looks back a day without a window,
+		// so the fake answers only the month, and each result its own.
+		if q.Get("time_period") != "month" || (q.Get("page") != "" && q.Get("page") != "1") {
+			return emptyPage
+		}
+		switch q.Get("rule_suite_result") {
+		case "bypass":
+			return "rule_suites_bypass.json"
+		case "fail":
+			return "rule_suites_fail.json"
 		}
 		return emptyPage
 	}
@@ -613,7 +1142,42 @@ func (s *Server) resolve(body []byte) []byte {
 	out = strings.ReplaceAll(out, "@SOON_EPOCH@", strconv.FormatInt(soon.Unix(), 10))
 	out = strings.ReplaceAll(out, "@SOON@", soon.Format(time.RFC3339))
 	out = weekEpochMarker.ReplaceAllStringFunc(out, s.weekEpoch)
+	if strings.Contains(out, pagesSiteMarker) {
+		out = strings.ReplaceAll(out, pagesSiteMarker, PagesSite())
+	}
 	return []byte(daysAgoMarker.ReplaceAllStringFunc(out, s.agoDate))
+}
+
+// pagesSiteMarker is the token a fixture names the Pages site's host by.
+const pagesSiteMarker = "@PAGES_SITE@"
+
+// pagesSite is the TLS server PagesSite names, one per test binary.
+var pagesSite struct {
+	once    sync.Once
+	address string
+}
+
+// PagesSite is the address, 127.0.0.1 and a port, of the TLS server the
+// fixtures name as the host of the account's Pages site, so that the handshake
+// the inventory family makes with that host never leaves the machine. It
+// presents the certificate net/http/httptest presents, which no system trusts:
+// a sweep writes the site as served a certificate of unknown authority, issued
+// by Acme Co, the same on every machine.
+//
+// One for the whole test binary and never closed, as the rate limits' reset is
+// one instant per binary: the address is part of the site's url and domain,
+// and the three sweeps behind the containerised suite's stores, each with its
+// own fake, have to write the same ones.
+func PagesSite() string {
+	pagesSite.once.Do(func() {
+		srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+		// The collector hangs up after the handshake and refuses the
+		// certificate, which the server would otherwise print every sweep.
+		srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+		srv.StartTLS()
+		pagesSite.address = srv.Listener.Addr().String()
+	})
+	return pagesSite.address
 }
 
 // daysAgoMarker matches "@DAYS_AGO_12@" and "@DAYS_AHEAD_90@", which become
@@ -685,17 +1249,26 @@ func (s *Server) weekEpoch(marker string) string {
 //
 // Three suites need this. The card gallery draws the pictures committed under
 // site/src/assets and a test compares them byte for byte, so the data behind
-// them has to be the same data every day. And the sweep test in internal/run
-// that runs two sweeps days apart needs the fixtures to stand still between
-// them, so that only the runner's clock moves. The containerised suite's
-// check that a second sweep into one InfluxDB database adds no dated row needs
-// the same, for the same reason: its two fakes are two, and a UTC midnight
-// between them would date every fixture a day later. Everywhere else the
-// point of a relative date is that it moves. Call it before the first
-// request.
+// them has to be the same data every day. The sweep test in internal/run that
+// runs two sweeps days apart needs the fixtures to stand still between them,
+// so that only the runner's clock moves. And the containerised suite freezes
+// every fake it starts at its one instant, the one each collector it runs
+// dates itself by, so that the three processes that load its stores read the
+// same fixtures as of the same moment. Everywhere else the point of a
+// relative date is that it moves. Call it before the first request.
+//
+// The rate limits' reset does not follow it (see resetAt), so no test of the
+// reserve may rely on a reset that moves.
 func (s *Server) FreezeAt(at time.Time) {
 	s.now = at.UTC
 }
+
+// resetAt is the instant every fake of one test binary says its buckets reset
+// at. A reset computed per request moved seconds_to_reset between two sweeps
+// of one instant; one computed from a frozen clock would sit in the past of
+// the wall clock the client's brake reads, which would take the window for
+// turned over. One instant an hour from the binary's start is neither.
+var resetAt = time.Now().UTC().Truncate(time.Second).Add(time.Hour)
 
 // The offsets the fixtures spell their dates with, for the assertions that
 // have to name one. A test that wrote the date out instead would be checking a
@@ -714,12 +1287,19 @@ const (
 // the day a fixture spelled as an offset. Resolving it here rather than
 // writing the date out is what stops the assertion and the fixture drifting
 // apart.
-func DaysAgo(n int) time.Time {
-	return time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -n)
-}
+func DaysAgo(n int) time.Time { return DaysAgoFrom(time.Now(), n) }
 
 // DaysAgoDate is that day as a fixture spells it.
 func DaysAgoDate(n int) string { return DaysAgo(n).Format(time.DateOnly) }
+
+// DaysAgoFrom is the UTC midnight n days before the day of at, for a test whose
+// fakes are frozen at at rather than reading the wall clock.
+func DaysAgoFrom(at time.Time, n int) time.Time {
+	return at.UTC().Truncate(24*time.Hour).AddDate(0, 0, -n)
+}
+
+// DaysAgoDateFrom is that day as a fixture spells it.
+func DaysAgoDateFrom(at time.Time, n int) string { return DaysAgoFrom(at, n).Format(time.DateOnly) }
 
 // asHelloWorld reads a request for another of octocat's repositories as the
 // same request for hello-world, and returns the name it replaced. A request
@@ -739,4 +1319,41 @@ func asHelloWorld(r *http.Request) (routed *http.Request, repo string) {
 		routed.URL.Path += "/" + suffix
 	}
 	return routed, name
+}
+
+// TwinRun is the run of the fixtures that finished in the same second as run
+// 1000163135, of the same workflow, event, conclusion and actor, with a job
+// of the same name: the pair 2.10.0 gives an instant of its own each.
+const TwinRun = 1000163136
+
+// DropTwinRun takes TwinRun out of the run listing. A Graphite path holds one
+// value a second, so Graphite keeps one run of the pair by construction and
+// every other store two, and a suite that compares what the stores draw would
+// read that as a difference on every panel over runs or jobs. It is called
+// before the first request.
+func (s *Server) DropTwinRun() {
+	s.tb.Helper()
+	dec := json.NewDecoder(bytes.NewReader(s.bodies["actions_runs.json"]))
+	dec.UseNumber()
+	var listing struct {
+		Total json.Number      `json:"total_count"`
+		Runs  []map[string]any `json:"workflow_runs"`
+	}
+	if err := dec.Decode(&listing); err != nil {
+		s.tb.Fatalf("actions_runs.json: %v", err)
+	}
+	kept := listing.Runs[:0]
+	for _, r := range listing.Runs {
+		if id, _ := r["id"].(json.Number); id.String() != strconv.Itoa(TwinRun) {
+			kept = append(kept, r)
+		}
+	}
+	if len(kept) == len(listing.Runs) {
+		s.tb.Fatalf("actions_runs.json holds no run %d", TwinRun)
+	}
+	body, err := json.Marshal(map[string]any{"total_count": len(kept), "workflow_runs": kept})
+	if err != nil {
+		s.tb.Fatal(err)
+	}
+	s.bodies["actions_runs.json"] = body
 }

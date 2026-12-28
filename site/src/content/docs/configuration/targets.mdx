@@ -60,6 +60,115 @@ targets:
 `exclude` takes shell globs, so `someone/experiment-*` drops a whole prefix in
 one line.
 
+Naming one of the account's own repositories, a fork of yours for instance,
+costs no request to discover it: the listing already returned it, with the
+four things discovery wants to know about it. Only a name no listing returns,
+someone else's repository or one of an organisation not in `orgs`, is read on
+its own each time the list is rebuilt.
+
+## A renamed or transferred repository
+
+A rename or a transfer keeps a repository's GitHub id and changes its name,
+which is what every row is tagged with. Discovery tells repositories apart by
+that id:
+
+- **One the listing returns under a new name** is read on under it, not as a
+  new repository: the state file keeps each repository's id, and the sweep that
+  finds it under another name carries every mark of the old name to the new.
+  See [a repository is known by its
+  id](/ghchronicle/how/#a-repository-is-known-by-its-id).
+- **A name in `repos` that GitHub now serves under another** is collected once,
+  under GitHub's name, with a warning to put the configuration right. GitHub
+  answers the old name with a redirect to the repository's id for as long as
+  nobody takes the name, which is what lets the old name be followed at all.
+  Before 2.11.0 it was collected under the configured name, and when the
+  account also owned it, a second time under the new one, every sweep; the
+  first sweep that keeps its id carries what the state file kept under the
+  configured name to GitHub's, as for any rename. The searches for work
+  elsewhere leave it out under both names, since search
+  does not follow a rename.
+- **An `exclude` entry naming a former name** still excludes the repository,
+  with a warning naming both names, as long as the rename was found by a sweep
+  this state file kept. Once another repository of the listing has that name,
+  the entry is that one's, and excludes it alone.
+
+A name that differs from GitHub's only in case is not a rename: GitHub serves
+a name in any case, and the configured spelling is kept, since it is the one
+every row has carried. A repository the account owns and the configuration
+names in another case is collected once, under the configured spelling.
+
+```text
+level=WARN msg="targets.repos names jmrplens/cxxward, which GitHub now calls jmrplens/safekeel (id 1475026730): collected as jmrplens/safekeel; update the configuration"
+```
+
+## A renamed account
+
+`targets.user` and each of `targets.orgs` are logins, and GitHub frees a
+renamed login at once, keeps no redirect from it and gives it to whoever asks
+next. So the start of every process asks which account each configured login
+is, by its GitHub id, at one GraphQL point, and records the ids in the state
+file (`account_ids`):
+
+- A login with no id on record has its id recorded.
+- A login GitHub now answers with another account than the one on record is
+  somebody else's: the start is refused, naming both ids and
+  `GET /user/{id}`, which answers the login the recorded account has now.
+  Collecting it would write a stranger's account into the same series.
+- A login GitHub no longer knows, with an id on record, is followed: the
+  account's current login is asked at `GET /user/{id}` (or
+  `/organizations/{id}`), the run collects under it, every start warns to set
+  the setting to it, and the rename is recorded for `-migrate`, which removes
+  the rows both logins hold and leaves the old login's other rows as history.
+- A login GitHub no longer knows on a new state file, as the Action's is unless
+  its state file is restored with `actions/cache`, or on one 2.11.0 or earlier
+  wrote, refuses the start: nothing on record says which account it was, and the
+  message names `GET /user/{id}` as the way to find the new login.
+
+A failure to ask, GitHub down, refuses nothing: it is warned of and asked again
+at the next start.
+
+## An organisation
+
+`orgs` collects every repository the organisation's listing returns to the
+token, private ones included where the account can see them, under the same
+three switches as the account's own. Four more things follow from listing one:
+
+- **What it says about itself.** The `orgs` family writes a row of `gh_org` for
+  each: its members and owners, teams, outside collaborators, invitations,
+  Copilot seats, runners, secrets, variables, webhooks, apps, projects and
+  Actions cache, which the dashboard's Organizations section draws. Beside it
+  go the GitHub Apps installed on it, each dated when it was installed
+  (`gh_org_installation`) and what each may do now (`gh_org_app`), its Actions
+  and security policy (`gh_org_policy`) and its Actions and Dependabot secrets
+  with their age and last rotation (`gh_org_secret`). Most of it answers an
+  owner alone, and a member's row leaves those counts out and writes none of
+  the other four.
+- **Its bill.** The `billing` family reads the organisation's usage report into
+  `gh_org_billing_usage`, apart from the account's, since an organisation's
+  repositories are billed to it and somebody else pays it. Only its owners may
+  read it; for a member it is nothing to write. The days that bill charged AI
+  credits on are read again by model into `gh_org_ai_credit_usage`.
+- **Its packages.** The `profile` family lists the organization's packages
+  beside the account's, into `gh_package` and `gh_package_version` with `user`
+  naming the organization, which the Inventory section's packages table shows
+  as the owner.
+- **Its work is not work elsewhere.** The pull requests, issues, discussions
+  and comment counts of `gh_external_contribution` and the `_elsewhere` totals
+  leave out every listed organisation and every named repository, which the
+  repository families already write. An organisation the account belongs to without
+  listing it still counts as elsewhere.
+
+Listing is the wrong tool for an organisation the account only works in. One
+that hosts thousands of repositories (conda-forge held 30,214 on 2026-11-21)
+would put every one in the sweep, so name the few the account maintains in
+`repos` instead. A named repository is left out of work elsewhere the same way,
+but brings no bill and no `gh_org` row: the organisation's report covers all of
+its repositories, and only its owners may read it.
+
+The tag `own` on the comment and contribution rows is narrower: it says the
+account itself owns the repository, and a listed organisation does not change
+it, since it is part of every such row's identity.
+
 ## Why forks and archived are off by default
 
 Both defaults exist for the same reason, which is the rate limit.
@@ -67,20 +176,23 @@ Both defaults exist for the same reason, which is the rate limit.
 - **A fork's traffic is almost always zero.** GitHub reports views and clones
   per repository, and for a fork that nobody visits, that is fourteen days of
   zeroes per sweep. It costs four calls per repository to learn nothing.
-- **An archived repository cannot change.** Its stars can still move, but
-  nothing else can, and collecting it spends the budget on rows that never
-  move again.
+- **An archived repository takes no more work.** Its stars, forks and
+  watchers can still move, and those are read anyway, as below. Nothing else
+  can, and collecting it spends the budget on rows that never move again.
 
 Turn either on when the assumption does not hold for you. A fork you actually
 develop in is a real repository with real traffic, and `repos` is the way to
 name that one without also collecting the forty bookmarks.
 
-Off is not invisible, on two counts. An archived repository still gets the one
-row it has, `gh_repo_archived`, dated the instant it was archived: the listing
-a sweep already pays for says which repositories are archived, and the
-`totals` family asks the date of all of them in one query at its own cadence,
-so the _Repositories archived_ table exists from the first sweep and costs one
-point per `totals` sweep after it. And a [backfill](/ghchronicle/how/backfill/) collects archived
+Off is not invisible, on two counts. An archived repository still gets two
+rows from every `totals` sweep: `gh_repo_archived`, dated the instant it was
+archived, and `gh_repo_total`, its lifetime counts as they stand, stars and
+forks included, stamped at the sweep. The listing a sweep already pays for
+says which repositories are archived, and the `totals` family asks about all
+of them in one query per twenty five at its own cadence, so the _Repositories
+archived_ table exists from the first sweep, the account's star and fork
+totals count them, and the cost is a point per twenty five archived
+repositories per `totals` sweep. And a [backfill](/ghchronicle/how/backfill/) collects archived
 repositories in full whatever this key says, because their history is the
 account's history and one walk of it is enough. Forks stay as configured in
 both cases: an archived fork under `include_forks: false` has no row.
@@ -114,7 +226,13 @@ Set it to `false` to collect only public repositories.
 
 ## The discovery cadence
 
-The repository list is rebuilt at most once an hour. Repositories are created
-rarely and listing them costs a page per hundred, so a new repository can take
-up to an hour to enter the sweep. Naming it in `repos` does not change that;
-restarting the process does.
+The repository list is rebuilt once an hour: at the first sweep an hour after
+the last listing, to within half a tick, the margin [a family's
+cadence](/ghchronicle/configuration/cadences/#heartbeat-the-loops-tick-which-is-not-a-cadence)
+gets too. Repositories are created rarely and listing them costs a page per
+hundred, so a new repository can take up to an hour to enter the sweep. Before
+2.6.1 the list had no margin and could outlive the sweep an hour after it by a
+few milliseconds, so at the quarter-hour tick a new repository waited up to an
+hour and a quarter about half the time. Naming it in `repos` does not change
+that; restarting the process does, and so does each `-once`, which lists them
+afresh.

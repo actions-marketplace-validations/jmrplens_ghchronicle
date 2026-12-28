@@ -16,9 +16,10 @@ import (
 // standard output, so a user pipes them into psql.
 //
 // This is the sink for the Grafana user who self-hosts PostgreSQL or
-// TimescaleDB and runs no InfluxDB. The tool cannot speak the PostgreSQL wire
-// protocol without a driver, and a driver is a dependency this repository
-// does not take, so it emits the SQL and leaves the connection to psql. The
+// TimescaleDB and runs no InfluxDB, when the load is meant to happen
+// somewhere this process cannot reach, later, under review, or into another
+// SQL engine. A database this process can reach is Postgres's, the other half,
+// which connects through a driver and writes the same statements itself. The
 // text is the contract: a table per measurement, a TEXT column per tag, a
 // typed column per field, and a primary key on the time plus the tag columns.
 // That key is what makes a rewrite of the traffic window converge instead of
@@ -115,6 +116,65 @@ func (s *SQL) Write(_ context.Context, points []Point) (int, error) {
 		return written, s.w.Flush()
 	}
 	return written, nil
+}
+
+// Drop writes DROP TABLE IF EXISTS for a measurement into the stream, and
+// forgets the table, so that the next point of it declares the table again
+// after the drop. A migration uses it: replayed in order, the target loses the
+// table in the old shape and gains it in the new one. Measured with psql
+// against PostgreSQL 18.6, an INSERT after the DROP with no CREATE TABLE
+// between them is refused.
+func (s *SQL) Drop(measurement string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.schema == nil {
+		s.schema = newSQLSchema()
+	}
+	if s.file != nil {
+		if err := s.file.open(); err != nil {
+			return err
+		}
+	}
+	// Forgotten before the statement goes, since a rotation on the way
+	// forgets everything and the table has to be declared again either way.
+	delete(s.schema.tables, measurement)
+	if err := s.emit("DROP TABLE IF EXISTS " + ident(measurement) + ";"); err != nil {
+		return err
+	}
+	if s.w != nil {
+		return s.w.Flush()
+	}
+	return nil
+}
+
+// Forget forgets what the stream declared of a measurement's table, so that
+// its next point declares it again: a migration that rewrote the table where
+// it is, with another key, writes it.
+func (s *SQL) Forget(measurement string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.schema != nil {
+		delete(s.schema.tables, measurement)
+	}
+}
+
+// Statement writes one statement a migration made, as it is, between the
+// rows before it and the rows after it.
+func (s *SQL) Statement(stmt string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file != nil {
+		if err := s.file.open(); err != nil {
+			return err
+		}
+	}
+	if err := s.emit(stmt); err != nil {
+		return err
+	}
+	if s.w != nil {
+		return s.w.Flush()
+	}
+	return nil
 }
 
 // sqlShape is the union of what a batch carries for one measurement. The

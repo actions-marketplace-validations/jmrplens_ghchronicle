@@ -63,6 +63,9 @@ func sweepRunner(t *testing.T, handler http.HandlerFunc) *Runner {
 	t.Cleanup(srv.Close)
 	api := ghapi.New("token", 5*time.Second)
 	api.SetBaseURL(srv.URL)
+	// The handlers here that answer 502 do it on purpose, so the client's
+	// one retry is asked at once rather than after its pause.
+	api.SetRetryPause(0)
 
 	cfg := &config.Config{
 		// BaseURL names the server too: the achievements family derives
@@ -158,6 +161,9 @@ func groupRunner(t *testing.T, groups []string, every config.Every, handler http
 	t.Cleanup(srv.Close)
 	api := ghapi.New("token", 5*time.Second)
 	api.SetBaseURL(srv.URL)
+	// The handlers here that answer 502 do it on purpose, so the client's
+	// one retry is asked at once rather than after its pause.
+	api.SetRetryPause(0)
 
 	cfg := &config.Config{
 		// BaseURL names the server too: the achievements family derives
@@ -223,7 +229,7 @@ func TestASweepSkipsFamiliesOutsideTheSelection(t *testing.T) {
 }
 
 // TestTheTickFollowsTheSelection: the sweep tick is the shortest enabled
-// cadence, so dropping the two fifteen-minute groups lengthens it. This is a
+// cadence, so dropping the three fifteen-minute groups lengthens it. This is a
 // consequence of the design rather than a feature, and it is pinned here
 // because internal/run computes it from the same narrowed map and was not
 // changed to do so.
@@ -240,7 +246,7 @@ func TestTheTickFollowsTheSelection(t *testing.T) {
 
 	var kept []string
 	for _, group := range config.Groups() {
-		if group != "ci" && group != "collector" {
+		if group != "ci" && group != "collector" && group != "feeds" {
 			kept = append(kept, group)
 		}
 	}
@@ -251,8 +257,8 @@ func TestTheTickFollowsTheSelection(t *testing.T) {
 	if err := narrowed.Cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if got := narrowed.shortestInterval(); got != 30*time.Minute {
-		t.Errorf("without ci and collector the tick = %s, want 30m", got)
+	if got := narrowed.shortestInterval(); got != time.Hour {
+		t.Errorf("without ci, collector and feeds the tick = %s, want 1h", got)
 	}
 }
 
@@ -573,29 +579,47 @@ func TestARepositoryThatRunsOutOfBudgetLeavesTheFamilyUnmarked(t *testing.T) {
 	}
 }
 
-// TestTheRepositoryListIsReusedForExactlyTheDiscoveryInterval: a list an
-// hour old is still the list, and one a moment older is rebuilt.
-func TestTheRepositoryListIsReusedForExactlyTheDiscoveryInterval(t *testing.T) {
+// TestTheRepositoryListIsRebuiltHalfATickBeforeTheHour: the list is reused
+// until the discovery interval less half a tick, and rebuilt from then on,
+// which is the margin due gives a family. Without it the sweep an hour after
+// the listing, reading its clock a millisecond early, reused the list for a
+// tick more, and at the quarter hour tick a repository created in between
+// waited an hour and a quarter for its first sweep.
+func TestTheRepositoryListIsRebuiltHalfATickBeforeTheHour(t *testing.T) {
 	t.Parallel()
 	var asked atomic.Int32
 	r := sweepRunner(t, func(w http.ResponseWriter, _ *http.Request) {
 		asked.Add(1)
 		_, _ = w.Write([]byte(`[]`))
 	})
+	r.Cfg.Heartbeat = "15m"
+	if err := r.Cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now()
-	r.reposAt = now.Add(-discoverInterval)
+	// Three ticks on: the list is still the list.
+	r.reposAt = now.Add(-45 * time.Minute)
 	if err := r.discoverRepos(t.Context(), now); err != nil {
 		t.Fatal(err)
 	}
 	if n := asked.Load(); n != 0 || names(r.repos) != "o/n" {
-		t.Errorf("a list exactly an hour old was rebuilt: %d requests, repos %q", n, names(r.repos))
+		t.Errorf("a list three ticks old was rebuilt: %d requests, repos %q", n, names(r.repos))
 	}
-	later := now.Add(time.Nanosecond)
-	if err := r.discoverRepos(t.Context(), later); err != nil {
+	// Just inside the margin: still the list.
+	r.reposAt = now.Add(-(discoverInterval - 7*time.Minute - 31*time.Second))
+	if err := r.discoverRepos(t.Context(), now); err != nil {
 		t.Fatal(err)
 	}
-	if asked.Load() == 0 || !r.reposAt.Equal(later) {
-		t.Errorf("a list past the hour was not rebuilt: %d requests, rebuilt at %s", asked.Load(), r.reposAt)
+	if n := asked.Load(); n != 0 {
+		t.Errorf("a list more than half a tick short of the hour was rebuilt: %d requests", n)
+	}
+	// The fourth tick, a millisecond short of the hour: rebuilt.
+	r.reposAt = now.Add(-(discoverInterval - time.Millisecond))
+	if err := r.discoverRepos(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	if asked.Load() == 0 || !r.reposAt.Equal(now) {
+		t.Errorf("the sweep a millisecond short of the hour kept the list: %d requests, rebuilt at %s", asked.Load(), r.reposAt)
 	}
 }
 
@@ -759,7 +783,7 @@ func TestEverySweepOnATickIsJudgedByItsOwnAnswer(t *testing.T) {
 	}{
 		{name: "every tick succeeds", finished: 3},
 		{
-			name: "every tick fails", discoveredAgo: discoverInterval - 30*time.Second,
+			name: "every tick fails", discoveredAgo: discoverInterval - 45*time.Second,
 			named: []string{"not-a-full-name"}, finished: 1, failed: 2,
 		},
 	} {
@@ -846,10 +870,30 @@ func TestJobLogsReachBackNoFurtherThanGitHubKeepsThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 9, 12, 10, 0, 0, 0, time.UTC)
-	if got := r.jobLogs(now); !got.Since.Equal(now.Add(-2*time.Hour)) || got.Walk.Pages != 0 || got.MaxJobs != 0 {
+	if got := r.jobLogs(now); !got.Since.Equal(now.Add(-2*time.Hour)) || got.Walk.Pages != 0 || got.MaxJobs != 0 || got.Warn == nil {
 		t.Errorf("a sweep = %+v, want two hours back on the collector's own page", got)
 	}
+	// A sweep skips the logs an earlier pass read; a backfill asks for all.
+	if got := r.jobLogs(now); got.Logged == nil {
+		t.Error("a sweep remembers no log it read, so the overlap of two windows fetches each again")
+	}
+	// Left unmarked by passes a sink refused, or stopped: back to a cadence
+	// before the last run, on every page, and never past ninety days.
 	ninety := now.AddDate(0, 0, -90)
+	for _, tc := range []struct {
+		last, reach time.Time
+	}{
+		{now.Add(-90 * time.Minute), now.Add(-2 * time.Hour)},
+		{now.Add(-9 * time.Hour), now.Add(-10 * time.Hour)},
+		{now.AddDate(0, 0, -200), ninety},
+	} {
+		r.State.Mark("joblogs", tc.last)
+		got := r.jobLogs(now)
+		widened := tc.reach.Before(now.Add(-2 * time.Hour))
+		if !got.Since.Equal(tc.reach) || widened != (got.Walk.Pages == -1 && got.Walk.Since.Equal(tc.reach)) || got.Logged == nil {
+			t.Errorf("a sweep after a run at %s = %+v, want %s back, skipping the logs read", tc.last, got, tc.reach)
+		}
+	}
 	r.Backfill = true
 	for _, tc := range []struct {
 		name         string
@@ -861,8 +905,9 @@ func TestJobLogsReachBackNoFurtherThanGitHubKeepsThem(t *testing.T) {
 	} {
 		r.BackfillSince = tc.since
 		got := r.jobLogs(now)
-		if !got.Since.Equal(tc.reach) || !got.Walk.Since.Equal(tc.reach) || got.Walk.Pages != -1 || got.MaxJobs != 500 {
-			t.Errorf("a backfill with %s = %+v, want every page back to %s, five hundred jobs", tc.name, got, tc.reach)
+		if !got.Since.Equal(tc.reach) || !got.Walk.Since.Equal(tc.reach) || got.Walk.Pages != -1 || got.MaxJobs != 500 ||
+			got.Warn == nil || got.Logged != nil {
+			t.Errorf("a backfill with %s = %+v, want every page back to %s, five hundred jobs, no log skipped", tc.name, got, tc.reach)
 		}
 	}
 }
@@ -908,8 +953,10 @@ func TestTheDependencyDiffStartsWhereTheLastOneEnded(t *testing.T) {
 		switch path := req.URL.Path; {
 		case strings.HasSuffix(path, "/commits/HEAD") && head != "":
 			_, _ = w.Write([]byte(head))
-		case strings.HasSuffix(path, "/dependency-graph/sbom"):
-			_, _ = w.Write([]byte(`{"sbom":{"packages":[]}}`))
+		case strings.HasSuffix(path, "/sbom/generate-report"):
+			answerSBOMRequest(w)
+		case strings.HasSuffix(path, "/sbom/fetch-report/1"):
+			_, _ = w.Write([]byte(`{"packages":[]}`))
 		case strings.Contains(path, "/dependency-graph/compare/"):
 			_, after, _ := strings.Cut(path, "/compare/")
 			compared = append(compared, after)
@@ -947,6 +994,111 @@ func TestTheDependencyDiffStartsWhereTheLastOneEnded(t *testing.T) {
 	sweep(start.Add(4*time.Minute), "")
 	if got := r.State.LastHead["o/n"]; got != "bbb" {
 		t.Errorf("a sweep that could not read the head left %q, want bbb kept", got)
+	}
+}
+
+// TestACompareThatFailedKeepsTheHeadItHad: the photograph was delivered, the
+// range was not, and a head recorded past the range would start the next
+// diff after it, so the changes in it would reach no store.
+func TestACompareThatFailedKeepsTheHeadItHad(t *testing.T) {
+	t.Parallel()
+	var broken atomic.Bool
+	broken.Store(true)
+	r := sweepRunner(t, func(w http.ResponseWriter, req *http.Request) {
+		switch path := req.URL.Path; {
+		case strings.HasSuffix(path, "/commits/HEAD"):
+			_, _ = w.Write([]byte("bbb"))
+		case strings.HasSuffix(path, "/sbom/generate-report"):
+			answerSBOMRequest(w)
+		case strings.HasSuffix(path, "/sbom/fetch-report/1"):
+			_, _ = w.Write([]byte(`{"packages":[]}`))
+		case strings.Contains(path, "/dependency-graph/compare/aaa...bbb") && broken.Load():
+			http.Error(w, "<html>bad gateway</html>", http.StatusBadGateway)
+		case strings.Contains(path, "/dependency-graph/compare/aaa...bbb"):
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		}
+	})
+	r.Cfg.Every = everyOnly("deps")
+	if err := r.Cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	r.State.LastHead = map[string]string{"o/n": "aaa"}
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	if err := r.repoFamilies(t.Context(), start); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.State.LastHead["o/n"]; got != "aaa" {
+		t.Errorf("a compare that failed left the head at %q, want aaa kept", got)
+	}
+	broken.Store(false)
+	if err := r.repoFamilies(t.Context(), start.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.State.LastHead["o/n"]; got != "bbb" {
+		t.Errorf("the compare answered on the next sweep and left the head at %q, want bbb", got)
+	}
+}
+
+// answerSBOMRequest is GitHub's answer to being asked for a report.
+func answerSBOMRequest(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusCreated)
+	_, _ = w.Write([]byte(`{"sbom_url":"https://api.github.com/repos/o/n/dependency-graph/sbom/fetch-report/1"}`))
+}
+
+// TestAPhotographThatIsNotReadyKeepsTheHeadItHad: the head is what says the
+// photograph of it was taken. Recorded for a report GitHub had not built yet,
+// it would keep the repository from being asked again until its next commit,
+// and nothing would say the photograph is missing.
+func TestAPhotographThatIsNotReadyKeepsTheHeadItHad(t *testing.T) {
+	t.Parallel()
+	var ready atomic.Bool
+	var reports atomic.Int32
+	r := sweepRunner(t, func(w http.ResponseWriter, req *http.Request) {
+		switch path := req.URL.Path; {
+		case strings.HasSuffix(path, "/commits/HEAD"):
+			_, _ = w.Write([]byte("bbb"))
+		case strings.HasSuffix(path, "/sbom/generate-report"):
+			reports.Add(1)
+			answerSBOMRequest(w)
+		case strings.HasSuffix(path, "/sbom/fetch-report/1") && ready.Load():
+			_, _ = w.Write([]byte(`{"packages":[]}`))
+		case strings.HasSuffix(path, "/sbom/fetch-report/1"):
+			// Longer than the family waits for, so the test does not wait
+			// for it either.
+			w.Header().Set("Retry-After", "3600")
+			w.WriteHeader(http.StatusAccepted)
+		case strings.Contains(path, "/dependency-graph/compare/aaa...bbb"):
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		}
+	})
+	r.Cfg.Every = everyOnly("deps")
+	if err := r.Cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	r.State.LastHead = map[string]string{"o/n": "aaa"}
+	start := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	if err := r.repoFamilies(t.Context(), start); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.State.LastHead["o/n"]; got != "aaa" {
+		t.Errorf("a report that was not ready left the head at %q, want aaa kept", got)
+	}
+	if _, marked := r.State.LastRun["deps"]; marked {
+		t.Error("the family was marked as run with no photograph taken anywhere")
+	}
+	ready.Store(true)
+	if err := r.repoFamilies(t.Context(), start.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.State.LastHead["o/n"]; got != "bbb" {
+		t.Errorf("the next sweep read the report and left the head at %q, want bbb", got)
+	}
+	if n := reports.Load(); n != 1 {
+		t.Errorf("%d reports asked for over two sweeps, want the late one read by the second", n)
 	}
 }
 
@@ -1007,5 +1159,52 @@ func TestACardOnlySweepLeavesTheStateFileAsItFoundIt(t *testing.T) {
 				t.Errorf("the state file remembers the newest event = %v, want %v", got, tc.saved)
 			}
 		})
+	}
+}
+
+// TestAfterSweepFollowsEverySweepTheLoopRuns, the first and each tick's, on
+// the loop's own goroutine: what it changes in the state is never changed
+// under a sweep.
+func TestAfterSweepFollowsEverySweepTheLoopRuns(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r, log := tickRunner(t, 0)
+		calls := 0
+		r.AfterSweep = func(context.Context) {
+			calls++
+			if got := strings.Count(log.String(), `msg="sweep finished"`); got != calls {
+				t.Errorf("call %d came after %d sweeps", calls, got)
+			}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- r.Serve(ctx) }()
+		time.Sleep(2*time.Minute + time.Second)
+		synctest.Wait()
+		cancel()
+		<-done
+		if calls != 3 {
+			t.Errorf("called %d times over three sweeps", calls)
+		}
+	})
+}
+
+// TestEachSweepAsksThePagesHostsAgain: the reader of the certificates Pages
+// hosts serve lasts one sweep. Two sweeps of one instant, as a frozen clock
+// or a backfill resumed in the same process makes them, are still two passes,
+// and the second asks each host again rather than repeating the first's
+// answers.
+func TestEachSweepAsksThePagesHostsAgain(t *testing.T) {
+	t.Parallel()
+	r := sweepRunner(t, http.NotFound)
+	now := time.Now().UTC().Truncate(time.Second)
+	sweepAt(t, r, now)
+	first := r.servedSites()
+	if first == nil {
+		t.Fatal("a sweep made no reader of the Pages hosts")
+	}
+	sweepAt(t, r, now)
+	if r.servedSites() == first {
+		t.Error("the second sweep of one instant kept the first's reader, and its answers")
 	}
 }

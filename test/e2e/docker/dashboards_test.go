@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +22,7 @@ import (
 	"time"
 
 	"github.com/jmrplens/ghchronicle/v2/internal/grafana"
+	"github.com/jmrplens/ghchronicle/v2/test/e2e/pointset"
 )
 
 // The five dashboards, against the five stores one sweep loaded.
@@ -40,7 +40,8 @@ import (
 //
 //  1. did the datasource reject it,
 //  2. did a panel the sweep has something to show in answer with something,
-//  3. do the stores agree where they claim to hold the same fact.
+//  3. do the stores draw the same values, which dashboards_agree_test.go asks
+//     of what each panel puts on the screen.
 //
 // The run itself is cmd/check_dashboards' own, lifted into internal/grafana so
 // that the command and this suite cannot drift into asking different
@@ -56,23 +57,24 @@ const dashboardsDir = "../../../dashboards"
 // to be this rather than read blindly, because the whole suite is framed by it:
 // an empty panel is judged against what the sweep wrote inside this window.
 //
-// Deliberately not a wider one. Measured here at now-3y, two stores answer
-// differently for reasons that belong to a store that has seen one sweep and
-// not to any dashboard:
+// Deliberately not a wider one. Measured here at now-3y, Graphite answers
+// differently for a reason that belongs to a store that has seen one sweep
+// and not to any dashboard: it keeps two archives, 1h:120d and 1d:12y, and a
+// query wider than the hourly archive reads the daily one, which whisper
+// fills only by propagating complete hourly slots, so after a single sweep it
+// is empty and a counting panel answers 0 where the other stores answer 1.
+// The hourly archive was thirty days until the Code panels pinned themselves
+// to ninety, which put two of them the wrong side of that edge although the
+// dashboard range never moved; storage-schemas.conf says the rest. That is
+// worth knowing and not a defect this suite should report as one, so the
+// range under test is the dashboard's own.
 //
-//   - Graphite keeps two archives, 1h:120d and 1d:12y. A query wider than the
-//     hourly archive reads the daily one, which whisper fills only by
-//     propagating complete hourly slots, so after a single sweep it is empty
-//     and a counting panel answers 0 where the other stores answer 1. The
-//     hourly archive was thirty days until the Code panels pinned themselves
-//     to ninety, which put two of them the wrong side of that edge although
-//     the dashboard range never moved; storage-schemas.conf says the rest.
-//   - Elasticsearch refuses a date_histogram of one hour across years:
-//     "Trying to create too many buckets ... [65536]". Four panels fail at
-//     now-3y and none of them at thirty days.
-//
-// Both are worth knowing and neither is a defect this suite should report as
-// one, so the range under test is the dashboard's own.
+// Elasticsearch used to be the second reason: it refused a date_histogram of
+// one hour across years, "Trying to create too many buckets ... [65536]", on
+// four panels at now-3y. Its charts bin by the range now, as the other
+// stores' do, and the datasource widens such a bucket where a range would ask
+// for too many; measured on the 2.6.2 branch, the six charts of an hour or
+// five minutes answer three years without an error.
 const (
 	dashboardRange  = "now-30d"
 	dashboardWindow = 30 * 24 * time.Hour
@@ -111,12 +113,9 @@ type dashboardOutcome struct {
 	// is not the time; numbers is those of them that are numbers.
 	values  int
 	numbers []float64
-	// named is the subset of those numbers that a column name identifies: a
-	// column holding exactly one number, which is the shape of a stat. It is
-	// what lets the cross-store comparison read a group of named values one
-	// value at a time, rather than skipping any panel that draws more than
-	// one number.
-	named map[string]float64
+	// answer is the whole reply, which is what the comparison of what each
+	// store draws reads, after the panel's own transformations.
+	answer map[string]any
 }
 
 // answered reports whether the panel put anything on the screen.
@@ -155,6 +154,28 @@ type dashboardRun struct {
 	// the sweep. The exporter is scraped rather than pushed to, and a machine
 	// that firewalls its docker bridge will not let the container reach it.
 	promSkip string
+	// sweeps is the points of every sweep that loaded a store: the SQL
+	// stores', the push stores' and the exporter's, which ran seconds to
+	// minutes apart from the same fixtures, dated by one instant.
+	sweeps [][]sqlStoresPoint
+	// sets is the same three sweeps as the rows a store keeps, read while
+	// the exporter's file is still the one that fed Prometheus (a later test
+	// runs another into the same directory), for
+	// TestTheSweepsBehindTheStoresAgree; setsErr is why they could not be.
+	sets    map[string]pointset.Set
+	setsErr error
+	// asked is when each store's panels were asked, first to last: a value
+	// a query computes from now() moves by as much between two stores.
+	asked map[string][2]time.Time
+	// overNothing is what each store's stats and gauges answered about a
+	// repository with nothing in it, and overQuiet what they answered over
+	// quiet, a range no point of any sweep falls in (see
+	// tiles_over_nothing_test.go). Both are asked here while the exporter
+	// Prometheus scrapes is still running: it lives as long as the test that
+	// started it, and a query put to Prometheus once it is gone finds every
+	// series marked stale.
+	overNothing, overQuiet map[string][]grafana.Result
+	quiet                  [2]time.Time
 }
 
 var (
@@ -183,9 +204,15 @@ func dashboardsRunInto(t *testing.T, s *Stack) (*dashboardRun, error) {
 	// The context is the first test's, which is the one the whole run happens
 	// under: everything below is issued inside the sync.Once above.
 	ctx := t.Context()
-	run := &dashboardRun{outcomes: map[string]map[int]dashboardOutcome{}}
+	run := &dashboardRun{
+		outcomes: map[string]map[int]dashboardOutcome{}, asked: map[string][2]time.Time{},
+		overNothing: map[string][]grafana.Result{}, overQuiet: map[string][]grafana.Result{},
+	}
 	sweep := sqlStoresRun(ctx, t, s)
 	oracle := sqlStoresPoints(t, sweep)
+	if err := suiteDayError("the window the dashboards are judged against"); err != nil {
+		return nil, err
+	}
 	run.inWindow, run.written = dashboardOracle(oracle, time.Now().Add(-dashboardWindow))
 
 	// InfluxDB, Elasticsearch and Graphite were written by the sweeps
@@ -201,7 +228,19 @@ func dashboardsRunInto(t *testing.T, s *Stack) (*dashboardRun, error) {
 	if err := dashboardAwaitGraphite(ctx, s); err != nil {
 		return nil, err
 	}
-	run.promSkip = dashboardsLoadPrometheus(t, s)
+	var exporter []sqlStoresPoint
+	var exporterFile sweepFile
+	run.promSkip, exporter, exporterFile = dashboardsLoadPrometheus(t, s)
+	run.sweeps = [][]sqlStoresPoint{oracle, pushPoints(t, push), exporter}
+	run.sets, run.setsErr = sweepSets(map[string]sweepFile{
+		"the SQL stores' sweep":  {sweep.Points, sweep.GitHub},
+		"the push stores' sweep": {push.Points, push.GitHub},
+		"the exporter's sweep":   exporterFile,
+	})
+	run.quiet = quietRange(run.sweeps)
+	if err := suiteDayError("the range every dashboard is asked over"); err != nil {
+		return nil, err
+	}
 
 	client := grafana.Client{URL: s.GrafanaURL, Token: s.GrafanaToken}
 	repos := dashboardRepos(oracle)
@@ -231,10 +270,20 @@ func dashboardsRunInto(t *testing.T, s *Stack) (*dashboardRun, error) {
 			})
 		run.outcomes[store.name] = dashboardOutcomes(results)
 		dashboardRetryEmpty(ctx, t, client, store.name, panels, dashboardVars(doc, store, repos), run.outcomes[store.name])
+		run.asked[store.name] = [2]time.Time{started, time.Now()}
 		t.Logf("%-14s %d panels in %s", store.name, len(panels), time.Since(started).Round(time.Millisecond))
 		if reportErr := dashboardReport(store.name, results, run.outcomes[store.name]); reportErr != nil {
 			return nil, reportErr
 		}
+		if store.name != "prometheus" || run.promSkip == "" {
+			run.overNothing[store.name] = askTilesOverNothing(ctx, client, doc, store)
+			run.overQuiet[store.name] = askTilesOverQuiet(ctx, client, doc, store, repos, run.quiet)
+		}
+	}
+	// After the last answer as well: a midnight crossed while the stores were
+	// asked splits them between two days.
+	if err := suiteDayError("the range the last dashboards were asked over"); err != nil {
+		return nil, err
 	}
 	return run, nil
 }
@@ -242,9 +291,9 @@ func dashboardsRunInto(t *testing.T, s *Stack) (*dashboardRun, error) {
 func dashboardOutcomes(results []grafana.Result) map[int]dashboardOutcome {
 	out := make(map[int]dashboardOutcome, len(results))
 	for _, r := range results {
-		values, numbers, named := dashboardAnswer(r.Answer)
+		values, numbers := dashboardAnswer(r.Answer)
 		out[r.Panel.Index] = dashboardOutcome{
-			panel: r.Panel, err: r.Err, values: values, numbers: numbers, named: named,
+			panel: r.Panel, err: r.Err, values: values, numbers: numbers, answer: r.Answer,
 		}
 	}
 	return out
@@ -331,13 +380,16 @@ func dashboardRetryEmpty(ctx context.Context, t *testing.T, client grafana.Clien
 // dashboardsLoadPrometheus starts an exporter and points Prometheus at it, and
 // says why it could not when it could not. The scrape is the one thing on this
 // machine a firewall can refuse, and a suite that failed for it would be
-// reporting the firewall rather than the dashboard.
-func dashboardsLoadPrometheus(t *testing.T, s *Stack) string {
+// reporting the firewall rather than the dashboard. It also hands back the
+// points the exporter's sweep wrote to its file sink beside the exporter.
+func dashboardsLoadPrometheus(t *testing.T, s *Stack) (skip string, points []sqlStoresPoint, file sweepFile) {
 	t.Helper()
 	run := startExporterSweep(t)
+	file = sweepFile{filepath.Join(run.Dir, "points.jsonl"), run.GitHub}
+	points = pushPoints(t, &pushSweep{Points: file.path})
 	if err := s.SetPrometheusTarget(t.Context(), run.Port); err != nil {
 		if errors.Is(err, ErrExporterUnreachable) {
-			return err.Error()
+			return err.Error(), points, file
 		}
 		t.Fatalf("pointing Prometheus at the exporter: %v", err)
 	}
@@ -357,9 +409,9 @@ func dashboardsLoadPrometheus(t *testing.T, s *Stack) string {
 			}
 			return nil
 		}); err != nil {
-		return err.Error()
+		return err.Error(), points, file
 	}
-	return ""
+	return "", points, file
 }
 
 // dashboardPromScalar is the first value of an instant query.
@@ -405,10 +457,15 @@ func dashboardPromScalar(ctx context.Context, s *Stack, expr string) (float64, e
 // creates is the sink's own business (one per numeric field per tag set,
 // booleans included) and restating it here would be a second copy of that rule,
 // wrong the first time either changed.
+//
+// Six minutes, where three were enough up to 2.11.0: 2.12.0's sweep makes
+// about 1,300 leaves, and on a machine other containers held at a load of 55
+// carbon was still creating them three minutes after the sweep (2026-12-15),
+// which failed every dashboard test of the run as never drawn.
 func dashboardAwaitGraphite(ctx context.Context, s *Stack) error {
 	const quiet = 32 // WaitUntil polls every 250ms, so eight seconds without a new leaf
 	last, stable := -1, 0
-	return WaitUntil(ctx, "carbon to finish writing the sweep to whisper", 3*time.Minute,
+	return WaitUntil(ctx, "carbon to finish writing the sweep to whisper", 6*time.Minute,
 		func(ctx context.Context) error {
 			now := time.Now()
 			points, err := graphiteRender(ctx, s, "countSeries(github.**)", now.Add(-time.Hour), now)
@@ -459,6 +516,15 @@ func dashboardVars(doc map[string]any, store dashboardStore, repos []string) gra
 	}
 	if v.AllValue == "" {
 		v.Repos = repos
+	}
+	// The Graphite dashboard bins its charts by variables a render computes
+	// from the range, which /api/ds/query would hand Graphite by name.
+	span, err := grafana.RangeSpan(dashboardRange, "now", time.Now())
+	if err == nil {
+		v.Intervals, err = grafana.AutoIntervals(doc, span)
+	}
+	if err != nil {
+		panic(fmt.Sprintf("the %s dashboard's interval variables over %s: %v", store.name, dashboardRange, err))
 	}
 	// InfluxDB 3 in SQL mode has no macro of its own, so the dashboard's
 	// $__timeFilter(time) is expanded here, the way cmd/check_dashboards
@@ -611,45 +677,29 @@ func dashboardReport(store string, results []grafana.Result, outcomes map[int]da
 	return os.WriteFile(filepath.Join(dir, store+".json"), raw, 0o600)
 }
 
-// dashboardAnswer is what a panel put on the screen: how many values it drew,
-// and those of them that are numbers. The time column is skipped: a timestamp
-// is the axis, not an answer.
-func dashboardAnswer(res map[string]any) (values int, numbers []float64, named map[string]float64) {
+// dashboardAnswer is what a panel's queries answered: how many values, and
+// those of them that are numbers. The time column is skipped: a timestamp is
+// the axis, not an answer.
+func dashboardAnswer(res map[string]any) (values int, numbers []float64) {
 	results, _ := res["results"].(map[string]any)
-	named = map[string]float64{}
 	for _, ref := range slices.Sorted(maps.Keys(results)) {
 		answer, _ := results[ref].(map[string]any)
 		frames, _ := answer["frames"].([]any)
 		for _, raw := range frames {
 			frame, _ := raw.(map[string]any)
-			n, nums, cols := dashboardFrameAnswer(frame)
+			n, nums := dashboardFrameAnswer(frame)
 			values += n
 			numbers = append(numbers, nums...)
-			for name, v := range cols {
-				// A name two frames both answer is not one value, so it is
-				// not comparable and neither copy is kept.
-				if _, clash := named[name]; clash {
-					named[name] = math.NaN()
-					continue
-				}
-				named[name] = v
-			}
 		}
 	}
-	return values, numbers, named
+	return values, numbers
 }
 
-// dashboardFrameAnswer also returns every column that holds exactly one
-// number, by its own name. That is a stat's shape, one tile or one value of a
-// group, and it is the only shape a number can be compared across stores by
-// name at all: a column of many rows has no single reading, and a column of
-// none has nothing to read.
-func dashboardFrameAnswer(frame map[string]any) (values int, numbers []float64, named map[string]float64) {
+func dashboardFrameAnswer(frame map[string]any) (values int, numbers []float64) {
 	schema, _ := frame["schema"].(map[string]any)
 	fields, _ := schema["fields"].([]any)
 	data, _ := frame["data"].(map[string]any)
 	columns, _ := data["values"].([]any)
-	named = map[string]float64{}
 	for i, raw := range fields {
 		if i >= len(columns) {
 			break
@@ -659,7 +709,6 @@ func dashboardFrameAnswer(frame map[string]any) (values int, numbers []float64, 
 			continue
 		}
 		column, _ := columns[i].([]any)
-		var only []float64
 		for _, v := range column {
 			if v == nil {
 				continue
@@ -667,38 +716,39 @@ func dashboardFrameAnswer(frame map[string]any) (values int, numbers []float64, 
 			values++
 			if n, ok := v.(float64); ok {
 				numbers = append(numbers, n)
-				only = append(only, n)
 			}
 		}
-		name, _ := field["name"].(string)
-		if name != "" && len(only) == 1 && len(column) == 1 {
-			named[name] = only[0]
-		}
 	}
-	return values, numbers, named
+	return values, numbers
 }
 
 // ── 1. No panel query errors ────────────────────────────────────────────────
 
 // dashboardMissing is every panel a store refuses because the query names
 // something this sweep never wrote: the value is the identifier the store
-// reports missing, either a bare measurement or measurement.field, and the test
-// checks against the sweep's own points that it really is absent before
-// accepting the excuse.
+// reports missing, either a bare measurement or measurement.field, or every
+// one of them, a space apart, when the query names more than one, and the test
+// checks against the sweep's own points that each really is absent before
+// accepting the excuse. Every one, and not the first the store happens to
+// name: the floor's check (influxdb_floor_test.go) writes what an entry names
+// and asks the panel again, and a name left out leaves the panel refused.
 //
 // The class matters more than the list. InfluxDB 3 creates a column the first
 // time it sees a value and DataFusion refuses to plan a query naming a column
 // that does not exist, so a panel selecting a field this account has never had
 // a value for does not come back empty: it comes back broken. PostgreSQL fails
 // the same way for a missing table, and for a field the sink never saw, but not
-// for the eight `url` entries below, because the SQL sink declares the column
-// in its DDL and leaves it null while the InfluxDB line protocol drops an empty
-// string and never creates it.
+// for the nine `url` fields below, because each of those measurements writes
+// its url as an empty string when the fixture has none: the SQL sink declares
+// the column and leaves it null, while the InfluxDB line protocol drops an
+// empty string and never creates it. A measurement that writes its url through
+// withURL carries no url at all when GitHub sent none, and then PostgreSQL has
+// no column either.
 //
 // Which of these a real account would meet is worth separating:
 //
 //   - `url` is absent from those fixtures and never absent from GitHub, so the
-//     eight are thin fixtures rather than a defect a user would see. Six more
+//     nine are thin fixtures rather than a defect a user would see. Seven more
 //     stood here until the fixtures gained the url GitHub always sends.
 //     gh_repo.url on panel 157 and gh_repo_total.url on panel 23 went first:
 //     both reached InfluxDB as an empty string, which the line protocol drops,
@@ -716,89 +766,71 @@ func dashboardFrameAnswer(frame map[string]any) (values int, numbers []float64, 
 //     panel 102 was the sixth, closed when the newest hundred
 //     forks moved into the audience batch: its fixture answers `url`, and the
 //     REST fixture gained `html_url` so the two roads could be held to the
-//     same rows;
+//     same rows. gh_release.url on panel 94 was the seventh, and the one that
+//     broke PostgreSQL as well: once gh_release wrote its url through withURL,
+//     a fixture release with no `html_url` wrote no url at all, so the column
+//     was missing from both stores and "Downloads by release" and "Release
+//     assets" were refused by each;
 //   - gh_account_total.commits comes from the commit search, which this fake
 //     GitHub does not answer;
 //   - seconds_to_resolve exists only on a resolved alert, and every code
 //     scanning alert here is open, so any account whose alerts are all open
 //     gets the broken panel;
-//   - the four missing tables (issue events, cache entries, account keys,
-//     dependency licenses) are families this account has nothing in, which is
-//     the ordinary case for most accounts;
-//   - gh_contribution_day_repo is the fifth missing table and the one case
-//     where the fixture rather than the account is thin. graphql_account.json
-//     carries commitContributionsByRepository with a totalCount per repository
-//     and no `contributions.nodes`, so the collector has no day to date a row
-//     at and writes none, while the per-repository totals it does write reach
-//     gh_contribution_repo and answer the panels above. Nothing but the two
-//     panels here reads the daily split, so a real account has both and this
-//     sweep has neither.
-//   - gh_repo_created is the sixth, and the fixture is thin in the same way:
-//     graphql_account.json carries totalRepositoryContributions as a number
+//   - the three missing tables (issue events, account keys, dependency
+//     licenses) are families this account has nothing in, which is the
+//     ordinary case for most accounts. Cache entries were a fourth until the
+//     fake answered the cache listing, with three CodeQL caches on one ref
+//     that the collector sums into one row;
+//   - gh_contribution_day_repo was the fourth missing table until 2.12.0,
+//     when graphql_account.json gained `contributions.nodes`: a public day of
+//     the account's repository, a private one of another of its repositories
+//     and a public one of somebody else's, so "Commits the profile hides" is
+//     run over the field repo_private, Elasticsearch's filters bucket
+//     included;
+//   - gh_repo_created is the fourth, and the fixture is thin in the way the
+//     commit days were: graphql_account.json carries totalRepositoryContributions as a number
 //     and no `repositoryContributions.nodes`, so the collector has neither a
 //     repository to name nor a date to stamp it at, and writes no row at all.
 //     Any account that created a repository inside GitHub's trailing year has
 //     them.
-//   - gh_repo_archived is the seventh and is not the fixture at all. The
+//   - gh_repo_archived is the fifth and is not the fixture at all. The
 //     measurement is written from the repository list the sweep discovers, so
 //     it needs `targets.include_archived`, and this sweep's config leaves it
 //     off. The fixture does hold an archived repository, octocat/linguist,
 //     archived a fortnight back, and with that setting off it is never asked
 //     about. An account running the default filter is in exactly the same
 //     position, which is why the panel's own description names the setting.
-//   - gh_dependency and gh_dependency_change are the eighth and ninth, beside
+//   - gh_dependency and gh_dependency_change are the sixth and seventh, beside
 //     gh_dependency_license above and for one reason shared by all three:
-//     `deps` is the one family fakegh.NotCollected leaves out, because there is
-//     no SBOM or dependency-diff fixture to switch it on for, so no sweep here
-//     creates the tables. gh_dependency_change could not be written by this suite even
-//     with one: the diff runs from the previous sweep's head, which a fresh
-//     state file does not have, so a first sweep resolves a head and writes
-//     nothing. Closing this gap is an SBOM fixture and a two-sweep fixture,
-//     not a change to the panels, and any account that switches the family on
-//     has both tables.
+//     `deps` is the one family fakegh.NotCollected leaves out, so no sweep here
+//     creates the tables, which is what a default configuration's store looks
+//     like: the family is off until it is asked for by name. The fake answers
+//     it, and the end-to-end suite collects it on its own; any account that
+//     switches the family on has the tables from its first sweep.
 //
 // The last two are real: on InfluxDB and PostgreSQL a panel about something you
-// do not have is an error message, not an empty panel. Graphite and
-// Elasticsearch answer the same panels with nothing at all, which is the
-// difference the three assertions here are for.
+// do not have was an error message, not an empty panel, and still is in a
+// PostgreSQL loaded from the SQL file. Graphite and Elasticsearch answer the
+// same panels with nothing at all, and since 2.12.0's review so does a store
+// the binary writes to, which creates every table at start: InfluxDB's list
+// is empty, and its panels are held to what they draw below instead.
 var dashboardMissing = map[string]map[int]string{
-	"influxdb": {
-		7:   "gh_repo_created",
-		8:   "gh_repo_archived",
-		30:  "gh_contribution_day_repo",
-		31:  "gh_contribution_day_repo",
-		51:  "gh_workflow.url",
-		55:  "gh_workflow.url",
-		57:  "gh_workflow.url",
-		68:  "gh_commit.url",
-		69:  "gh_label.url",
-		70:  "gh_milestone.url",
-		75:  "gh_issue_event",
-		86:  "gh_environment.url",
-		94:  "gh_release.url",
-		95:  "gh_release_asset.url",
-		96:  "gh_release_asset.url",
-		103: "gh_code_scanning_alert_item.seconds_to_resolve",
-		115: "gh_actions_cache_entry",
-		130: "gh_package.url",
-		131: "gh_gist.url",
-		134: "gh_key",
-		135: "gh_dependency_license",
-		140: "gh_dependency",
-		141: "gh_dependency_change",
-	},
+	// Every panel above was refused here until 2.12.0's review: the binary
+	// now creates at start each table the store lacks, with every column
+	// internal/sink/tables.json declares (sink.Declare), so a panel over a
+	// table or a field nothing wrote answers nothing, as Graphite and
+	// Elasticsearch always did. PostgreSQL is loaded from the SQL file, which
+	// declares only what it writes, and keeps its entries.
+	"influxdb": {},
 	"postgres": {
 		7:   "gh_repo_created",
 		8:   "gh_repo_archived",
-		30:  "gh_contribution_day_repo",
-		31:  "gh_contribution_day_repo",
-		75:  "gh_issue_event",
-		103: "gh_code_scanning_alert_item.seconds_to_resolve",
-		115: "gh_actions_cache_entry",
-		134: "gh_key",
-		135: "gh_dependency_license",
-		140: "gh_dependency",
-		141: "gh_dependency_change",
+		77:  "gh_issue_event",
+		106: "gh_code_scanning_alert_item.seconds_to_resolve",
+		155: "gh_key",
+		156: "gh_dependency_license",
+		161: "gh_dependency",
+		162: "gh_dependency_change",
 	},
 }
 
@@ -826,13 +858,14 @@ var dashboardMissing = map[string]map[int]string{
 //     lengths, field 0 is len 2 but field 3 is len 1`.
 //
 // All three now take their reading with a `max`, which is answered as a number
-// over a boolean and appends a null for a missing value. Community profile and
-// Deploy keys say in their own descriptions that Elasticsearch reads the
-// largest value inside the range where the other dashboards read the newest
-// one; Repository settings says nothing because there is nothing to say, its
-// SQL twin being a MAX() over the same range. Panel 155, "Social accounts",
-// was the same family, `url` as a top_metrics, and was moved to a terms bucket
-// earlier.
+// over a boolean and appends a null for a missing value, and take it inside
+// each series' newest document, so it is the newest reading, as the other
+// dashboards read each series' newest row. For a while it was the largest
+// value inside the range instead, which each description had to admit; since
+// 2.6.1 a terms bucket on the timestamp, one key, newest first, narrows each
+// series to that document before the max reads it. Panel 155, "Social
+// accounts", was the same family, `url` as a top_metrics, and was moved to a
+// terms bucket earlier.
 var dashboardPluginBugs = map[string]map[int]string{}
 
 // TestDashboardPanelsAreAcceptedByTheirStore is the first question and the one
@@ -874,33 +907,42 @@ func dashboardCheckError(t *testing.T, run *dashboardRun, store string, o *dashb
 }
 
 // dashboardCheckMissing is what keeps the list above from being an excuse: the
-// identifier it names has to be one the sweep really never wrote, and the store
-// has to be complaining about that identifier and not about something else.
+// identifiers it names have to be ones the sweep really never wrote, and the
+// store has to be complaining about one of them and not about something else.
 func dashboardCheckMissing(t *testing.T, run *dashboardRun, store string, o *dashboardOutcome, missing string) {
 	t.Helper()
-	measurement, field, hasField := strings.Cut(missing, ".")
-	named := field
-	if !hasField {
-		named = measurement
+	if why := unwrittenExcuse(run.written, run.inWindow, missing, o.err); why != "" {
+		t.Errorf("panel %d %q is excused on %s as %q, but %s", o.panel.Index, o.panel.Title, store, missing, why)
 	}
-	switch {
-	case !hasField:
-		if run.written[measurement] != nil {
-			t.Errorf("panel %d %q is excused on %s as %q having no table, but the sweep wrote %d "+
-				"of them", o.panel.Index, o.panel.Title, store, measurement, run.inWindow[measurement])
+}
+
+// unwrittenExcuse says why a refusal is not the one an entry of dashboardMissing
+// excuses, over the points of the sweep that loaded the store (written and
+// inWindow, as dashboardOracle reduces them), and is empty when it is. Shared
+// with the floor's check, so that a refusal is excused there on the same terms
+// as in the suite's own store and not on a looser one.
+func unwrittenExcuse(written map[string]map[string]bool, inWindow map[string]int, missing, refusal string) string {
+	named := false
+	for id := range strings.FieldsSeq(missing) {
+		measurement, field, hasField := strings.Cut(id, ".")
+		switch {
+		case !hasField && written[measurement] != nil:
+			return fmt.Sprintf("%s has no table there, and the sweep wrote %d of them", measurement, inWindow[measurement])
+		case hasField && written[measurement] == nil:
+			return "the sweep wrote no " + measurement + " at all"
+		case hasField && written[measurement][field]:
+			return "the sweep did write " + id + ", so the store refusing it is a defect and not a thin " +
+				"fixture: " + grafana.Trim(refusal, 200)
 		}
-	case run.written[measurement] == nil:
-		t.Errorf("panel %d %q is excused on %s as %q, but the sweep wrote no %s at all",
-			o.panel.Index, o.panel.Title, store, missing, measurement)
-	case run.written[measurement][field]:
-		t.Errorf("panel %d %q is excused on %s as %q, but the sweep did write that field, so the "+
-			"store refusing it is a defect and not a thin fixture: %s",
-			o.panel.Index, o.panel.Title, store, missing, grafana.Trim(o.err, 200))
+		if !hasField {
+			field = measurement
+		}
+		named = named || strings.Contains(refusal, field)
 	}
-	if !strings.Contains(o.err, named) {
-		t.Errorf("panel %d %q is excused on %s as %q, but that is not what the store complained "+
-			"about: %s", o.panel.Index, o.panel.Title, store, missing, grafana.Trim(o.err, 200))
+	if !named {
+		return "that is not what the store complained about: " + grafana.Trim(refusal, 200)
 	}
+	return ""
 }
 
 // dashboardCheckStale fails on an entry that no longer describes anything, so
@@ -922,6 +964,18 @@ func dashboardCheckStale(t *testing.T, run *dashboardRun, store string, list map
 }
 
 // ── 2. Panels that should have rows do ──────────────────────────────────────
+
+// keepsFailingEmpty is why "Workflows that keep failing" answers nothing in
+// the stores that apply its threshold in the query. Elasticsearch applies it
+// in the panel, after the answer this test reads, and Prometheus is left out
+// by promNeedsHistory.
+const keepsFailingEmpty = "the fixture's one workflow failed once in two runs, and the panel lists " +
+	"the ones that failed more than three times"
+
+// forksEmpty is why the forks panels draw nothing in the stores that read
+// listed and forks: bob's fork is forty-one days old, and the one inside the
+// range is mallory's, an account GitHub hides and does not count.
+const forksEmpty = "the one fork inside the range is of an account GitHub hides, which it does not count"
 
 // dashboardKnownEmpty is every panel that answers nothing although the sweep
 // wrote something inside the dashboard range for the measurement it reads. Each
@@ -949,41 +1003,50 @@ func dashboardCheckStale(t *testing.T, run *dashboardRun, store string, list map
 // drawn as a blank beside three numbers and no test would have spoken.
 var dashboardKnownEmpty = map[string]map[int]string{
 	"influxdb": {
-		55:  "every workflow run in the fixture succeeded, and the panel wants the ones that fail",
-		104: "the Dependabot alert inside the range is open, so it has no seconds_to_resolve",
-		137: "one sweep is one snapshot, and the panel counts the values that changed between two",
+		55:  keepsFailingEmpty,
+		73:  forksEmpty,
+		74:  forksEmpty,
+		158: "one sweep is one snapshot, and the panel counts the values that changed between two",
+		// Refused until the binary created every table at start, and now
+		// empty for the reasons the other stores are.
+		69:  "no commit in the fixture shares a sha with a failed run",
+		98:  "one sweep is one snapshot, and the panel is the difference between two download counts",
+		106: "every code scanning alert here is open, so no seconds_to_resolve was ever written",
 		// The good case, and the one the panel is built to draw rather than
 		// be refused for: the family rows of gh_collector_family are written
 		// every sweep whether or not anything failed, so the measurement and
 		// every column of it exist, and a sweep that lost no repository draws
 		// an empty list instead of a planner error.
-		153: "nothing failed in the sweep, and this panel lists the repositories a collector could not collect",
+		176: "nothing failed in the sweep, and this panel lists the repositories a collector could not collect",
 	},
 	"postgres": {
-		55:  "every workflow run in the fixture succeeded, and the panel wants the ones that fail",
-		68:  "no commit in the fixture shares a sha with a failed run",
-		96:  "one sweep is one snapshot, and the panel is the difference between two download counts",
-		104: "the Dependabot alert inside the range is open, so it has no seconds_to_resolve",
-		137: "one sweep is one snapshot, and the panel counts the values that changed between two",
-		153: "nothing failed in the sweep, and this panel lists the repositories a collector could not collect",
+		55:  keepsFailingEmpty,
+		73:  forksEmpty,
+		74:  forksEmpty,
+		69:  "no commit in the fixture shares a sha with a failed run",
+		98:  "one sweep is one snapshot, and the panel is the difference between two download counts",
+		158: "one sweep is one snapshot, and the panel counts the values that changed between two",
+		176: "nothing failed in the sweep, and this panel lists the repositories a collector could not collect",
 	},
 	"graphite": {
-		96:  "one sweep is one snapshot, and the panel is the difference between two download counts",
-		103: "every code scanning alert here is open, so no seconds_to_resolve was ever written",
-		104: "the Dependabot alert inside the range is open, so it has no seconds_to_resolve",
-		153: "nothing failed in the sweep, and this panel lists the repositories a collector could not collect",
+		55:  keepsFailingEmpty,
+		98:  "one sweep is one snapshot, and the panel is the difference between two download counts",
+		106: "every code scanning alert here is open, so no seconds_to_resolve was ever written",
+		107: "the Dependabot alert inside the range is open, so it has no seconds_to_resolve",
+		176: "nothing failed in the sweep, and this panel lists the repositories a collector could not collect",
 	},
 	// Prometheus lists only the panels that ask for something the exporter
 	// publishes right now and still get nothing. Everything else this dashboard
 	// leaves empty is derived by promNeedsHistory below, because the reason is
 	// the same for all of them and it is a property of the harness.
 	"prometheus": {
-		153: "nothing failed in the sweep, and this panel lists the repositories a collector could not collect",
+		176: "nothing failed in the sweep, and this panel lists the repositories a collector could not collect",
 	},
 	"elasticsearch": {
-		103: "every code scanning alert here is open, so no seconds_to_resolve was ever written",
-		104: "the Dependabot alert inside the range is open, so it has no seconds_to_resolve",
-		153: "nothing failed in the sweep, and this panel lists the repositories a collector could not collect",
+		74:  forksEmpty,
+		106: "every code scanning alert here is open, so no seconds_to_resolve was ever written",
+		107: "the Dependabot alert inside the range is open, so it has no seconds_to_resolve",
+		176: "nothing failed in the sweep, and this panel lists the repositories a collector could not collect",
 	},
 }
 
@@ -1105,197 +1168,4 @@ func dashboardCheckStaleEmpty(t *testing.T, run *dashboardRun, store string) {
 				"take the entry out", index, o.panel.Title, store)
 		}
 	}
-}
-
-// ── 3. The dashboards agree ─────────────────────────────────────────────────
-
-// dashboardDisagrees is every panel where two stores answer the same question
-// with different numbers although the panel says nothing about differing. It is
-// meant to stay this short.
-//
-// The one entry is honest rather than a rounding tolerance: InfluxDB's SQL has
-// no exact median. The panel is written as approx_percentile_cont(x, 0.5),
-// which is a t-digest estimate and answers 52 for the two jobs here, while
-// PostgreSQL's percentile_cont and Elasticsearch's percentiles both answer the
-// exact 47.5. Nothing in the panel's description says so, and a reader
-// comparing the two dashboards would be right to think one of them is wrong.
-//
-// Keyed by the name a reader sees rather than by ordinal: a panel's title, or
-// a value's own name where the reading is one value of a grouped stat, which
-// is what "Queue wait" now is. An ordinal moves every time a panel is added
-// above it, and the one entry here had drifted from the stat it describes to
-// a timeseries three sections away without anything noticing.
-var dashboardDisagrees = map[string]string{
-	"Queue wait": "InfluxDB has only an approximate median (approx_percentile_cont, a t-digest); " +
-		"PostgreSQL and Elasticsearch answer the exact one",
-}
-
-// TestTheDashboardsAgreeOnTheSameNumber is the third question. Two stores
-// asked the same panel should not answer two different numbers, and where they
-// honestly differ the specification already says so in the panel's own
-// description: the Prometheus sentences about scrape time, the Graphite ones
-// about storage slots, the Elasticsearch one about the range. So the
-// description is the allowance, and a panel whose description is identical in
-// two dashboards is a panel claiming the same fact in both.
-//
-// Only panels that reduce to a single number are compared. A table or a
-// timeseries is not comparable across these stores even when both are right:
-// each returns its own columns and its own bucketing, so summing them measures
-// the shape of the answer rather than the fact.
-func TestTheDashboardsAgreeOnTheSameNumber(t *testing.T) {
-	s := Start(t)
-	run := dashboardsRun(t, s)
-
-	compared, agreed := 0, 0
-	for _, index := range slices.Sorted(maps.Keys(run.subject)) {
-		answers := dashboardComparable(run, index)
-		if len(answers) < 2 {
-			continue
-		}
-		compared++
-		title := dashboardTitle(run, index)
-		if dashboardSameNumber(answers) {
-			agreed++
-			if _, listed := dashboardDisagrees[title]; listed {
-				t.Errorf("panel %d %q is listed as one the stores disagree on and they now agree (%v): "+
-					"take the entry out", index, title, answers)
-			}
-			continue
-		}
-		if _, listed := dashboardDisagrees[title]; listed {
-			continue
-		}
-		t.Errorf("panel %d %q answers differently in stores whose description of it is identical, "+
-			"so nothing warns a reader that it would: %v",
-			index, title, answers)
-	}
-	// A grouped stat draws several numbers, so the loop above skips it whole.
-	// Its values are still one number each and still comparable, by the name
-	// the group gives them, and this is where the tiles that were folded into
-	// groups are asked the same question they were asked as tiles.
-	for _, index := range slices.Sorted(maps.Keys(run.subject)) {
-		c, a := dashboardCompareValues(t, run, index)
-		compared += c
-		agreed += a
-	}
-	t.Logf("%d readings reduce to one number in two or more stores and describe it identically; "+
-		"%d of them agree", compared, agreed)
-	// The floor is a floor, not a measurement: it is here so that a change
-	// that quietly stops the comparison reducing anything fails instead of
-	// passing with nothing asked. Both shapes count towards it, a panel that
-	// is one number and a named value of a group, which is what kept it
-	// standing when twenty-two tiles became seven groups.
-	if compared < 40 {
-		t.Errorf("only %d readings were comparable, which is too few for this to have asked "+
-			"anything: the sweep or the descriptions have changed shape", compared)
-	}
-}
-
-// dashboardCompareValues asks the question of every named value of one panel
-// and reports how many were comparable and how many agreed.
-func dashboardCompareValues(t *testing.T, run *dashboardRun, index int) (compared, agreed int) {
-	t.Helper()
-	values := dashboardComparableValues(run, index)
-	for _, name := range slices.Sorted(maps.Keys(values)) {
-		answers := values[name]
-		if len(answers) < 2 {
-			continue
-		}
-		compared++
-		_, listed := dashboardDisagrees[name]
-		switch {
-		case dashboardSameNumber(answers):
-			agreed++
-			if listed {
-				t.Errorf("value %q of panel %d %q is listed as one the stores disagree on and "+
-					"they now agree (%v): take the entry out",
-					name, index, dashboardTitle(run, index), answers)
-			}
-		case !listed:
-			t.Errorf("value %q of panel %d %q answers differently in stores whose description of "+
-				"it is identical, so nothing warns a reader that it would: %v",
-				name, index, dashboardTitle(run, index), answers)
-		}
-	}
-	return compared, agreed
-}
-
-// dashboardComparableValues is dashboardComparable for a panel that draws more
-// than one number: every value InfluxDB names, against the stores that name it
-// too and describe the panel identically.
-func dashboardComparableValues(run *dashboardRun, index int) map[string]map[string]float64 {
-	reference, ok := run.outcomes["influxdb"][index]
-	if !ok || reference.err != "" || len(reference.numbers) < 2 {
-		return nil
-	}
-	out := map[string]map[string]float64{}
-	for name, v := range reference.named {
-		if math.IsNaN(v) {
-			continue
-		}
-		answers := map[string]float64{"influxdb": v}
-		for _, store := range dashboardStores {
-			if store.name == "influxdb" {
-				continue
-			}
-			o, found := run.outcomes[store.name][index]
-			if !found || o.err != "" || o.panel.Description != reference.panel.Description {
-				continue
-			}
-			if n, has := o.named[name]; has && !math.IsNaN(n) {
-				answers[store.name] = n
-			}
-		}
-		out[name] = answers
-	}
-	return out
-}
-
-// dashboardComparable is the stores that answered this panel with exactly one
-// number and describe it in the same words as the InfluxDB dashboard does.
-func dashboardComparable(run *dashboardRun, index int) map[string]float64 {
-	reference, found := dashboardOneNumber(run, "influxdb", index)
-	if !found {
-		return nil
-	}
-	out := map[string]float64{}
-	for _, store := range dashboardStores {
-		o, ok := dashboardOneNumber(run, store.name, index)
-		if !ok || o.panel.Description != reference.panel.Description {
-			continue
-		}
-		out[store.name] = o.numbers[0]
-	}
-	return out
-}
-
-// dashboardOneNumber is one store's outcome for the panel, reported only when
-// the panel ran without an error and reduced to exactly one number.
-func dashboardOneNumber(run *dashboardRun, store string, index int) (dashboardOutcome, bool) {
-	o, ok := run.outcomes[store][index]
-	return o, ok && o.err == "" && len(o.numbers) == 1
-}
-
-// dashboardSameNumber compares to a millionth of the value rather than exactly,
-// because Elasticsearch keeps a float as a float32 and hands it back widened:
-// the same 11.712 that the other three answer arrives from it as
-// 11.712000012397766. That is the format of the store, not a different answer,
-// and the one disagreement this suite does report is off by ten per cent.
-func dashboardSameNumber(answers map[string]float64) bool {
-	var first float64
-	seen := false
-	for _, v := range answers {
-		if !seen {
-			first, seen = v, true
-			continue
-		}
-		if math.Abs(v-first) > 1e-6*max(math.Abs(first), 1) {
-			return false
-		}
-	}
-	return true
-}
-
-func dashboardTitle(run *dashboardRun, index int) string {
-	return run.outcomes["influxdb"][index].panel.Title
 }

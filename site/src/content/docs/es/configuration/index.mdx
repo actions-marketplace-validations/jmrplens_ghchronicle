@@ -1,6 +1,6 @@
 ---
 title: El fichero
-description: "La configuración de ghchronicle: un fichero YAML, todos los valores expandibles desde el entorno, y para qué sirve cada bloque de primer nivel."
+description: "La configuración de ghchronicle: un fichero YAML, sus credenciales, direcciones y rutas expandibles desde el entorno, y para qué sirve cada bloque de primer nivel."
 searchTitle: El fichero de configuración de ghchronicle
 defaultColumns:
   - table: Clave
@@ -33,6 +33,9 @@ heartbeat: # cada cuánto despierta el bucle, para una prueba
 log: # nivel, formato y un fichero rotatorio opcional
 state_file: # lo que recuerda un reinicio
 backfill: # el límite, al ejecutar con -backfill
+advisories: # cuánto se escribe de un advisory de seguridad no publicado
+migrate: # lo que hace un arranque con lo que una actualización dejó en los almacenes
+grafana: # dónde se publica el dashboard, cuando se pide
 ```
 
 Solo `github.token` y uno de `targets.user`, `targets.orgs` o `targets.repos`
@@ -41,9 +44,10 @@ valor por defecto.
 
 ## Expansión de `${VAR}`
 
-Todo valor de tipo cadena se expande desde el entorno al arrancar.
-`${GITHUB_TOKEN}` se convierte en el valor de esa variable, o en una cadena
-vacía si no está definida.
+Una credencial, una dirección o una ruta de fichero se expande desde el
+entorno al arrancar. `${GITHUB_TOKEN}` se convierte en el valor de esa
+variable, o en una cadena vacía si no está definida, salvo en una ruta de
+fichero, más abajo.
 
 ```yaml
 github:
@@ -54,10 +58,43 @@ sinks:
     token: ${INFLUX_TOKEN}
 ```
 
+La expansión va por clave, no sobre el fichero entero, y estas son las claves
+a las que llega:
+
+- credenciales: `github.token`, `sinks.influxdb.token`, cada valor de
+  `sinks.otlp.headers`, `sinks.telegraf.username` y `password`,
+  `sinks.postgres.dsn`, `sinks.elasticsearch.api_key`, `username` y
+  `password`, y `grafana.token`, `user` y `password`;
+- direcciones: `github.base_url` y `web_url`, la `url` de `influxdb`, `loki`,
+  `telegraf` y `elasticsearch`, `sinks.otlp.endpoint`,
+  `sinks.graphite.addr`, `grafana.url` y `grafana.datasource.url`;
+- los identificadores de lo que Grafana ya tiene: `grafana.dashboard_uid`,
+  `grafana.datasource.uid` y `grafana.datasource.loki_uid`;
+- rutas de fichero: `state_file`, `sinks.dedupe_file`, `log.file`,
+  `sinks.file.path` y `sinks.sql.path`, donde una `~` inicial es además el
+  directorio personal, así que `state_file: ~/.ghchronicle/state.json` es un
+  fichero dentro de él. Solo se lee así una `~` sola o seguida de un
+  separador, `~nombre` se deja como está escrito, y una `~` cuando el proceso
+  no tiene directorio personal se rechaza al arrancar nombrando la clave.
+  También un `${VAR}` en una ruta que no está definido o está vacío, porque la
+  ruta que queda sin él no es la escrita:
+  `state_file: ${STATE_DIRECTORY}/state.json` sería `/state.json`, con el
+  registro de escrituras y el fichero de caché a su lado en la raíz del sistema
+  de ficheros. Antes de 2.6.1 no se expandía ninguna ruta, y esa `~` en un
+  `state_file` era un directorio llamado `~` dentro del directorio de trabajo.
+
+Cualquier otro valor se lee tal como está escrito, así que un `${VAR}` en
+`sinks.loki.tenant_id`, `sinks.influxdb.bucket`, `sinks.prometheus.listen`,
+una etiqueta, un prefijo o una cadencia le llega al colector como esos
+caracteres.
+
 Esta es toda la razón de que el fichero se pueda versionar. La configuración es
 la forma del despliegue y le corresponde estar en control de versiones; los
 tokens son credenciales y les corresponde un fichero de entorno con modo 600, o
-un almacén de secretos.
+un almacén de secretos. systemd lee ese fichero para un servicio que arranca;
+cualquier otra cosa se lo pasa al binario con
+[`-env-file`](/ghchronicle/es/reference/cli/#el-fichero-de-credenciales), que
+lo lee del mismo modo antes de expandir los `${VAR}` de aquí.
 
 <FileTree>
 
@@ -78,13 +115,13 @@ github:
   # web_url: https://github.example.com
 ```
 
-| Clave          | Por omisión         | Significado                                                                                                                                              |
-| -------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `token`        | obligatoria         | Un token personal clásico o fine-grained                                                                                                                 |
-| `reserve_rate` | `500`               | Llamadas que no se gastan nunca, para que lo demás que use el token siga funcionando. Un valor no positivo cae al valor por defecto                      |
-| `timeout`      | `30s`               | Por petición. GraphQL sobre una cuenta grande puede ser lento. Una duración de Go; lo que no se pueda interpretar o no sea positivo cae al valor por defecto |
-| `base_url`     | api.github.com      | Una instancia de GitHub Enterprise usa `https://<host>/api/v3`. GitHub Enterprise Server no sirve el historial diario de estrellas, así que allí [`gh_star_day`](/ghchronicle/es/collectors/measurements/#estrellas-y-forks) y los paneles que cuentan estrellas a partir de ella quedan vacíos |
-| `web_url`      | derivada de la API  | El sitio donde está la página de perfil, que `achievements` lee sin el token. Solo hace falta cuando `base_url` es un proxy delante de la API |
+| Clave          | Por omisión        | Significado                                                                                                                                                                                                                                                                                     |
+| -------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `token`        | obligatoria        | Un token personal clásico o fine-grained                                                                                                                                                                                                                                                        |
+| `reserve_rate` | `500`              | Llamadas que no se gastan nunca, para que lo demás que use el token siga funcionando. Un valor no positivo cae al valor por defecto                                                                                                                                                             |
+| `timeout`      | `30s`              | Por petición. GraphQL sobre una cuenta grande puede ser lento. Una duración de Go; lo que no se pueda interpretar o no sea positivo cae al valor por defecto                                                                                                                                    |
+| `base_url`     | api.github.com     | Una instancia de GitHub Enterprise usa `https://<host>/api/v3`. GitHub Enterprise Server no sirve el historial diario de estrellas, así que allí [`gh_star_day`](/ghchronicle/es/collectors/measurements/#estrellas-y-forks) y los paneles que cuentan estrellas a partir de ella quedan vacíos |
+| `web_url`      | derivada de la API | El sitio donde está la página de perfil, que `achievements` lee sin el token. Solo hace falta cuando `base_url` es un proxy delante de la API                                                                                                                                                   |
 
 La reserva se escala por cubo; ver [límites de la API](/ghchronicle/es/api/).
 
@@ -94,10 +131,27 @@ La reserva se escala por cubo; ver [límites de la API](/ghchronicle/es/api/).
 state_file: /var/lib/ghchronicle/state.json
 ```
 
-Siete cosas, y borrar el fichero cuesta una distinta por cada una:
+Veintidós cosas, y borrar el fichero cuesta una distinta por cada una:
 
 - `last_run`, cuándo corrió cada familia por última vez. Sin él todas las
-  familias vencen a la vez, así que la pasada siguiente es completa.
+  familias vencen a la vez, así que la pasada siguiente es completa, salvo que
+  el servicio arranca las familias de seis horas o más [una por
+  pasada](/ghchronicle/es/configuration/cadences/#las-familias-lentas-se-turnan).
+  Junto a ellas, `actions/unfinished` es cuándo hubo que repetir por primera vez
+  la pasada de `actions` que sigue a la última parada que lo necesitó; un día
+  después esa pasada se marca como ejecutada, le falte lo que le falte. Se queda
+  en el archivo, y no significa nada cuando es anterior a `actions`. Y
+  `<family>/refused` y `<family>/retried` son cuándo un destino rechazó por
+  primera vez las filas de una familia desde la última pasada suya entregada, y
+  cuándo corrió la última pasada que un destino rechazó. Esa familia no se marca
+  como ejecutada, y de las marcas de abajo que su pasada aprendió solo se mueven
+  `coauthored`, un total acumulado que cada pasada escribe entero, y los
+  repositorios que encontró `reported`, que solo ensanchan la siguiente lectura.
+  La siguiente pasada es en el siguiente tic, luego tras esperas que se doblan
+  hasta la cadencia de la propia familia, y al cabo de un día la familia se marca
+  diga lo que diga ese destino; [qué
+  familias](/ghchronicle/es/how/#el-fallo-es-por-repositorio-no-por-pasada)
+  vuelven a leer las filas rechazadas. Una pasada entregada entera borra las dos.
 - `first_saw`, cuándo se recorrió entera por primera vez la lista de
   stargazers de cada repositorio. Solo se escribe tras un recorrido que volvió
   sin error. Sin él el recorrido completo de la lista de stargazers se vuelve a
@@ -107,24 +161,188 @@ Siete cosas, y borrar el fichero cuesta una distinta por cada una:
   final del historial, no tras uno que un error o un 403 o 404 de una página
   posterior cortó. Sin él ese historial se vuelve a leer entero, una página por cada
   treinta semanas de vida del repositorio.
+- `deployments_read`, cuándo se recorrió por última vez la lista de despliegues
+  de cada repositorio hasta el final con sus estados, escrito cuando todos los
+  sinks aceptaron las filas. Sin él cada lista se vuelve a recorrer entera, que
+  aquí fueron 46 puntos de GraphQL para 3.532 despliegues, donde una pasada lee
+  los cien más recientes de cada una.
 - `last_head`, el commit en que estaba cada repositorio cuando corrió el diff
   de dependencias. Sin él los cambios de dependencias del hueco se pierden: la
   pasada siguiente tiene la fotografía y no el diff.
-- `last_full`, cuándo leyó una página entera cada familia que normalmente lee
-  solo lo que ha cambiado. Sin él una familia se lee como vencida, así que la
-  pasada siguiente las lee todas enteras.
+- `commit_head`, la cabeza de la rama por defecto hasta la que se leyeron y
+  entregaron los commits de cada repositorio, cuándo sustituyó a otra, y el id
+  corto y el día de cada commit de los últimos treinta días que llegó a los
+  almacenes, con esa cabeza o con una anterior. Es como se nota un push, sea
+  cual sea la fecha de sus commits, y como el siguiente push escribe solo los
+  suyos. Sin él se vuelven a leer y a escribir una vez los últimos treinta días
+  de cada repositorio que tiene commits en ellos, y un commit cuya firma haya
+  cambiado desde que se escribió tiene una segunda fila, como la tiene uno cuya
+  rama o autor haya cambiado en un almacén aún con la forma anterior a 2.12.0
+  (Graphite e InfluxDB 2 para siempre, cualquier otro hasta que `-migrate -yes`
+  lo reforme). Un
+  repositorio renombrado o transferido conserva su entrada, que sigue a su id
+  (`repo_ids`, más abajo). Nada se anota hasta que todos los destinos aceptan las filas, así que
+  mientras uno las rechace, un repositorio que no lo tiene se lee y se ofrece
+  otra vez en cada pasada.
+- `last_full`, cuándo hizo la lectura del día cada familia que normalmente lee
+  solo lo que ha cambiado: para `issues`, cada elemento abierto y lo que se
+  movió desde la lectura del día anterior, anotada por repositorio, así que uno
+  que falló la repite y ningún otro. Sin él un repositorio se lee como vencido,
+  así que la pasada siguiente la hace, llegando un mes atrás. Para `actions`, el
+  listado del día de las ejecuciones que esperan aprobación, anotado también
+  por repositorio: sin él la pasada siguiente vuelve a leer ese listado, una
+  petición condicional por repositorio.
 - `last_notified`, por dónde se cortó la ventana del buzón. Sin él a cero pide
   el buzón entero.
 - `last_event`, el evento más reciente que tenía el feed. Sin él vacío lee el
   feed entero.
+- `accepted_answers`, los ids de nodo de las respuestas aceptadas de la cuenta
+  en discusiones, tal como las nombró la última lectura completa de esa lista.
+  Cada una que una lectura completa posterior ya no nombra se pide por su id, y
+  se escribe con `answers` a 0 si se retiró su aceptación. No se registra nada
+  hasta que todos los destinos aceptan las filas, o hasta que un destino lleva
+  un día rechazándolas, que marca la familia diga lo que diga ese destino, como
+  hace con cada marca que una pasada retiene. Sin él una respuesta retirada
+  antes de la siguiente lectura completa, una vez más antigua que los cien
+  comentarios más recientes, sigue siendo respuesta en los almacenes.
+- `coauthored`, el recuento de Pair Extraordinaire que la familia
+  `achievements` ha dado por cerrado, el último día UTC que cubre, la versión de
+  la regla con la que se contó y el día en que se recorrió entero el historial
+  por última vez. Cada pasada recorre solo las pull requests fusionadas desde
+  ese día, y el historial entero otra vez una vez por semana o cuando la regla
+  ha cambiado. Sin él la pasada siguiente recorre enteras las pull requests
+  fusionadas de la cuenta, que en una cuenta con 2.315 fueron 35 consultas y
+  23,7 MB, donde una pasada que lo tiene recorre solo el día en curso: la
+  consulta de recuentos y una página del recorrido, dos puntos, y de 468 a
+  513 KB en cada pasada horaria que registró el proxy de producción contra la
+  misma cuenta el 2026-09-27, un tamaño que crece a lo largo del día con lo que
+  se fusiona.
+- `reported`, cada repositorio ajeno a la cuenta donde la familia `reported`
+  encontró un advisory que la nombra, o que nombró el buzón o la base global de
+  advisories, hasta dónde se leyeron por última vez el buzón y la base, y cada
+  arreglo que la cuenta abrió en el fork privado de un advisory y vio abierto
+  por última vez, con su cabeza y la rama a la que iba. Sin él la pasada
+  siguiente lee los últimos treinta días de los dos, un repositorio que solo
+  nombraba un hilo del buzón ya desaparecido se vuelve a encontrar solo cuando
+  se mueve alguno de sus advisories o con un backfill, que lee los dos enteros,
+  y un arreglo cuyo fork borró la publicación del advisory se queda abierto en
+  los almacenes, porque nada más recuerda por qué cabeza preguntar.
+- `open_alerts`, cada alerta de Dependabot que el listado de cada repositorio
+  dio por abierta la última vez, guardada entera, para que una que GitHub
+  retira, y que entonces sale de todos los listados, se pida por número y se
+  escriba como `withdrawn`. Una alerta se olvida solo cuando todos los destinos
+  aceptaron la fila que la cerró; una lectura que un destino rechazó añade lo
+  que encontró abierto y no olvida nada. Sin él una alerta retirada antes de la
+  lectura siguiente nunca se pregunta, y su fila sigue abierta.
+- `repo_ids`, el nombre con el que se listó por última vez el id de GitHub de
+  cada repositorio, incluidos los archivados que se dejan aparte. Una pasada que
+  lista un id con otro nombre sabe que es un renombrado o una transferencia, no
+  un repositorio nuevo, y lleva al nombre nuevo cada marca de arriba que se
+  guarda por nombre (`first_saw`, `history_read`, `deployments_read`, `last_head`, `commit_head`,
+  la lectura del día de `last_full` y `open_alerts`), conservando la que el
+  nombre nuevo ya tenga, y lo dice:
+  `repository renamed; -migrate removes the rows both names hold`. Sin él, un
+  repositorio renombrado antes del listado siguiente se lee como uno nuevo con
+  su nombre nuevo: su lista de stargazers y su historial de estrellas se
+  recorren enteros, su mes de commits e issues se escribe otra vez, su
+  diferencia de dependencias vuelve a empezar y sus alertas abiertas se olvidan.
+- `renames`, cada renombrado encontrado, con el id del repositorio, el nombre
+  antiguo, el que tiene ahora y cómo se encontró. Un renombrado que encontró el
+  listado es lo que hace que una entrada de `exclude` que nombra el nombre
+  antiguo siga excluyendo el repositorio, con un aviso que nombra los dos. Sin
+  él esa entrada deja de excluirlo.
+- `account_ids`, el id de GitHub de la cuenta configurada y de cada
+  organización configurada, con el que el arranque de cada proceso compara la
+  respuesta de GitHub (ver [`targets`](/ghchronicle/es/configuration/targets/)).
+  Sin él un login que GitHub renombró entretanto impide arrancar en vez de
+  seguirse, y uno que GitHub dio a otra cuenta no se detecta.
+- `accounts_seen`, cada otra cuenta que una fila nombró en un campo de login,
+  por su id, con su login y el día en que se vio por última vez, olvidada tras
+  180 días sin verse. Es lo que dice que esa cuenta se renombró. Sin él solo se
+  pierde el aviso de un renombrado, hasta que la cuenta se ve dos veces.
+- `account_renames`, cada renombrado de la cuenta configurada o de una
+  organización configurada que encontró el arranque, por el que `-migrate`
+  quita las filas duplicadas del login antiguo. Sin él las filas que tienen los
+  dos logins se quedan hasta quitarlas a mano.
+- `held_runs`, las ejecuciones de workflow que esperan aprobación, por el id de
+  su repositorio, cada una con cuándo se creó. Una ejecución se retiene en
+  cuanto una pasada la encuentra esperando, y se suelta cuando todos los
+  destinos aceptaron la fila de cómo concluyó y sus jobs, cuando GitHub responde
+  que ya no está o a los 35 días que puede durar una ejecución, acepten lo que
+  acepten los destinos para entonces, salvo que haya concluido y aún no tenga
+  fila. Una ejecución que concluyó y que una pasada no pudo escribir, un fallo
+  cuyo listado de jobs GitHub rechazó o una ejecución cuyo final GitHub no
+  quiso decir, se retiene igual hasta que una pasada la escribe, como mucho 70
+  días después de crearse. Sin él una ejecución aprobada o cerrada
+  mientras el fichero no está, una vez fuera de la página más nueva de su
+  listado, no se vuelve a preguntar y no recibe fila: el listado diario de las
+  ejecuciones que esperan vuelve a retener solo las que siguen esperando.
+- `fork_lists`, los forks de cada repositorio tal como los escribió la última
+  pasada que leyó su lista de forks hasta el final, por el id del repositorio,
+  para que un fork que una lectura entera posterior ya no encuentra se escriba
+  una vez como desaparecido. Sin él un fork borrado mientras el fichero no está
+  nunca se escribe como desaparecido, y los paneles de forks lo siguen
+  contando.
+- `package_tags`, cada versión de contenedor que una pasada escribió con un
+  tag que una persona puede nombrar, por paquete, con cuándo se publicó, y el
+  repositorio que nombra el paquete. Una versión se recuerda en cuanto una
+  pasada la escribe con tag, y se olvida cuando todos los destinos aceptaron su
+  fila con `tag_count` 0, escrita cuando se fueron todos sus tags o GitHub la
+  borró, sola o con su paquete. Sin él esa versión conserva en su fila los tags que llevaba, y
+  `tagged_versions` cuenta solo lo que leyó la pasada.
+- `stores`, para cada almacén en el que escribe una ejecución, adónde apunta,
+  la versión que escribió en él primero, la que lo hizo por última vez, las
+  [migraciones](/ghchronicle/es/install/upgrading/#migraciones) que se le han
+  aplicado, las copias de filas antiguas que una migración apartó allí y el
+  historial que una migración despejó allí y aún no ha vuelto a leer. Sin él un
+  fichero SQL, un Graphite o un Telegraf se toman por de la versión en marcha,
+  así que lo que dejó en ellos una versión anterior ya no se muestra, y un
+  almacén despejado y no releído parece uno que nunca guardó la forma antigua,
+  así que nada vuelve a leer su historial hasta que lo haga un
+  `-backfill -families` de las familias que nombraba la relectura.
 
-Seis de las siete cuestan solo cuota, porque lo que se vuelve a recoger se
+Ocho de las veintidós cuestan solo cuota, porque lo que se vuelve a recoger se
 indexa por medida, etiquetas y marca de tiempo y sobrescribe lo que ya está
-guardado. `last_head` es la que pierde algo: los cambios de dependencias entre
-la cabeza que tenía y la siguiente se leen de un rango que nadie puede nombrar
-una vez que la cabeza ha desaparecido.
+guardado. `last_head` pierde algo: los cambios de dependencias entre la cabeza
+que tenía y la siguiente se leen de un rango que nadie puede nombrar una vez que
+la cabeza ha desaparecido. También `reported`: un repositorio que solo nombró un
+hilo de la bandeja, cuando el hilo ya no está, solo se encuentra otra vez cuando
+se mueve uno de sus avisos, y un arreglo cuyo fork ya no está no se resuelve
+nunca. Y
+`open_alerts`: una alerta que GitHub retira mientras el fichero no está sale
+de todos los listados antes de que una lectura la vuelva a guardar, y su fila
+dice abierta para siempre. También `held_runs`: una ejecución que dejó de
+esperar mientras el fichero no estaba, o un fallo que aún esperaba su listado
+de jobs, no tiene fila una vez fuera de la página más nueva. También
+`fork_lists` y `package_tags`: un fork borrado mientras el fichero no está nunca
+se escribe como desaparecido, y una versión de contenedor de la que se fueron
+todos sus tags los conserva en su fila. También `accepted_answers`: una
+respuesta cuya aceptación se retira mientras el fichero no está, una vez más
+antigua que los cien comentarios más recientes, sigue siendo respuesta en los
+almacenes. También las marcas de las cuentas: sin `account_ids` no se detecta
+un login que GitHub dio a otra cuenta, sin `accounts_seen` no se avisa del
+renombrado de otra cuenta, y sin `account_renames` se quedan las filas que
+tienen los dos logins de la cuenta. `repo_ids` y `renames`
+cuestan lo que costaba un renombrado antes de guardarse: un repositorio
+renombrado mientras el fichero no está se lee como uno nuevo con su nombre
+nuevo, sus marcas se quedan con el antiguo, y una entrada de `exclude` que nombra
+el nombre antiguo deja de excluirlo. `commit_head` puede dejar una segunda fila de un
+commit, como dice su entrada. También pierde algo `stores`: qué versión escribió
+primero en un almacén al que no se le puede preguntar cuál es la clave de sus
+filas, y una relectura que una migración aún debe, son preguntas que nada puede
+responder después.
 
-Una pasada con `-card-only` no escribe ninguna de las siete. Sus puntos llegan a
+Un fichero que está y no se puede leer ni analizar no se toma por uno nuevo:
+una ejecución que escribe en los almacenes se detiene y lo nombra, porque leído
+como nuevo olvidaría una relectura aún debida, y su primer guardado pondría un
+fichero nuevo en su lugar. Una ejecución con otro usuario, root casi siempre,
+es lo que lo deja ilegible; devuélveselo al usuario con el que corre el
+colector. Una ejecución que guarda el fichero conserva lo que otro proceso
+registró de los almacenes desde que ella lo leyó, así que dos ejecuciones que
+se solapan, un `-once` de cron a la vez que un `-migrate -yes`, no deshacen
+cada una los registros de los almacenes de la otra.
+
+Una pasada con `-card-only` no escribe ninguna de las veintidós. Sus puntos llegan a
 [la tarjeta](/ghchronicle/es/card/) y a ningún almacén, así que una marca suya
 haría que la siguiente recogida se saltara una familia, o estrechara una
 lectura, cuyos datos fueron a parar a una imagen y a ningún otro sitio. El
@@ -138,46 +356,247 @@ sinks:
   dedupe_horizon: 720h
 ```
 
-| Clave                  | Por omisión                                     | Significado                                                                        |
-| ---------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `sinks.dedupe_file`    | junto a `state_file`, como `<nombre>-written.bin` | El registro de lo que ya se ha escrito. `off` lo desactiva para todos los destinos |
-| `sinks.dedupe_horizon` | `720h`                                          | Cuánto recuerda el registro un punto que ya nadie ofrece. Una duración de Go; lo que no se pueda interpretar o no sea positivo cae al valor por defecto |
+| Clave                  | Por omisión                                       | Significado                                                                                                                                             |
+| ---------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sinks.dedupe_file`    | junto a `state_file`, como `<nombre>-written.bin` | El registro de lo que ya se ha escrito. `off` lo desactiva para todos los destinos                                                                      |
+| `sinks.dedupe_horizon` | `720h`                                            | Cuánto recuerda el registro un punto que ya nadie ofrece. Una duración de Go; lo que no se pueda interpretar o no sea positivo cae al valor por defecto |
 
 Perderlo cuesta una pasada de reescritura y nada más, que es justo lo que quiere
 un almacén que se ha vaciado y hay que volver a llenar. Los dos ficheros quieren
 una ruta persistente:
 [solo se escribe lo que ha cambiado](/ghchronicle/es/sinks/#solo-se-escribe-lo-que-ha-cambiado).
 
+### La caché que hay a su lado
+
+```text
+/var/lib/ghchronicle/state-cache.bin
+```
+
+Junto a `state_file`, como `<nombre>-cache.bin`, está lo que una pasada aprendió
+de GitHub y que abarata la siguiente. No hay nada que configurar: su sitio es el
+del fichero de estado. Guarda seis cosas:
+
+- la [caché condicional](/ghchronicle/es/api/#los-etags-y-por-qué-un-304-es-gratis):
+  cada respuesta pedida dentro del doble de la cadencia más larga que corre la
+  configuración, y nunca menos de un día, 48 horas con las cadencias por
+  omisión, con el ETag con que llegó, así que un reinicio pregunta con
+  `If-None-Match` y recibe un 304 gratis;
+- las ejecuciones de workflow cuyos jobs ya se escribieron, y si cada listado
+  nombró algún job, para que un reinicio no los vuelva a listar y siga
+  escribiendo una ejecución que nadie aprobó como una que
+  [no ejecutó ningún job](/ghchronicle/es/collectors/measurements/#integración-continua);
+  una ejecución fallida que recordaba una versión anterior se lista una vez
+  más, porque solo su listado dice si no corrió nada;
+- los jobs fallidos cuyo log ya se escribió, para que ni un reinicio ni la
+  pasada siguiente, cuya ventana se solapa con la de esta, lo vuelvan a
+  descargar;
+- los [rechazos](/ghchronicle/es/api/#un-rechazo-también-se-recuerda), cada uno
+  hasta el final de su propio día;
+- los tamaños de página que la familia `totals` dio a la consulta de pull
+  requests;
+- los repositorios cuya última respuesta dijo que nunca han desplegado, a los
+  que la familia `deployments` pregunta sin sus estados, cinco por punto en
+  lugar de un punto cada uno; si se pierden, a cada uno de ellos se le
+  pregunta una vez con sus estados, a un punto cada uno.
+
+Las cuatro primeras vivían antes en el proceso, y cada reinicio las volvía a
+pagar.
+Medido en el servicio del autor el 2026-09-26, los primeros 38 minutos tras un
+reinicio gastaron 1.092 peticiones core cobradas en pasadas que costaban unas 66
+con la caché caliente.
+
+Las ejecuciones son la afirmación de que cada almacén tiene sus jobs, así que un
+arranque no las recupera donde eso no se sabe: donde ningún registro de
+escrituras recuerda lo que tienen los almacenes, que es lo que pasa al borrar el
+registro para volver a llenar un almacén vaciado, con `dedupe_file: off` o con
+el `dedupe: false` de un almacén, y en una ejecución cuyo registro no retiene
+nada, un relleno histórico, o que no guarda ninguno, un `-once` junto al
+servicio; y donde se ha añadido un destino, o se ha apuntado un destino a otro
+almacén, desde que se escribió el fichero. Sus jobs se
+vuelven a listar entonces y se ofrecen otra vez con todos los demás puntos. Los
+jobs fallidos son la afirmación de que cada almacén tiene su log, y solo no se
+recuperan en tres de esos casos: un registro que la configuración mantiene y que
+se lee vacío, un destino añadido desde entonces, como un Loki al que nunca se
+le ha dado un log, y un destino apuntado a otro almacén desde entonces, como un
+Loki llevado a un servidor nuevo. Una ejecución que no guarda registro y un almacén sin él sí
+los recuperan, porque así arranca esa ejecución cada vez, y olvidarlos ahí
+volvía a descargar los logs de la última ventana en cada ejecución de un
+`-once` programado hasta 2.10.0, que no guardaba ninguno; Loki, que guarda los
+logs, no tiene registro que borrar. Un `-once` guarda el registro desde 2.11.0,
+así que su primera ejecución tras la actualización, que no encuentra ninguno,
+es la que los vuelve a listar. Esos tres casos son noticia, y el arranque los dice:
+
+```text
+level=INFO msg="the write ledger remembers nothing, listing the jobs of the runs the cache file remembers again" runs=666
+level=INFO msg="a store was added since the cache file was written, listing the jobs of the runs it remembers again" stores=influxdb,loki,postgres written_to=influxdb,loki runs=666
+level=INFO msg="a store was pointed elsewhere since the cache file was written, listing the jobs of the runs it remembers again" stores=loki runs=666
+```
+
+Los demás son como corre siempre la configuración, un almacén sin registro o
+una ejecución que no guarda ninguno, y solo se dicen en `debug`, como
+`not every store keeps a write ledger`. Desde 2.11.0 las tres líneas de arriba
+dicen cuántos logs como `logs`, junto a `runs`.
+
+Cada arranque que encuentra el fichero dice lo que ha leído, en su primera
+pasada, y uno que no encuentra ninguno lo dice en `debug`, y desde 2.11.0 dice
+`logs` después de `runs`:
+
+```text
+level=INFO msg="cache file read" file=/var/lib/ghchronicle/state-cache.bin written=2026-09-27T15:27:41+02:00 answers=1170 runs=672 refusals=100 page_sizes=54 age=1s
+```
+
+Se escribe como mucho cada cinco minutos mientras el recolector corre, y una vez
+más cuando se para: al final de un `-once`, y cuando al servicio se le pide
+parar con `SIGTERM` o `SIGINT`, que es lo que envían `systemctl stop`,
+`docker stop` y Ctrl-C. Un proceso matado sin más no puede, así que `SIGKILL`,
+el OOM killer del núcleo, `docker kill`, `taskkill /F` y
+`Stop-ScheduledTask` pierden lo que aprendió desde el último guardado, cinco
+minutos como mucho, y el siguiente arranque vuelve a pedir esas respuestas. Un
+guardado que falla lo dice, y también un arranque que encuentra un fichero que
+no puede leer:
+
+```text
+level=WARN msg="cache file not saved" file=/var/lib/ghchronicle/state-cache.bin err="open /var/lib/ghchronicle/state-cache.bin.tmp: permission denied"
+level=WARN msg="cache file not read, the first pass of each family pays in full" file=/var/lib/ghchronicle/state-cache.bin err="..."
+```
+
+Una pasada con `-card-only` lo lee y no lo escribe, por la misma razón por la
+que deja en paz el fichero de estado.
+Un `-backfill` lo lee y tampoco lo escribe: las páginas que recorre son páginas
+que ninguna pasada pide, y guardadas desplazarían del fichero las respuestas de
+las propias pasadas. Una actualización lo conserva: una respuesta se guarda bajo
+la forma de lo que lee su recolector, así que las únicas respuestas que se
+vuelven a pedir enteras son las de un recolector que ahora lee otra cosa.
+
+Está acotado. Una respuesta de más de un megabyte se queda fuera, y también lo
+que pase de 64 MB, empezando por lo que menos recientemente se pidió. Medido
+contra la cuenta del autor, de 37 repositorios, una pasada de todas las familias
+guarda 1.065 respuestas, 10,3 MB de ellas y 1,6 MB de fichero, ninguna de más de
+404 KB. Con los días la caché en memoria crece con las respuestas cuya consulta
+lleva una ventana móvil: el servicio del autor tenía 6.695 tras cinco días y
+medio, unos 99 MB, y las 2.517 de ellas pedidas en las últimas 48 horas, que son
+las que guarda el fichero, suman unos 31 MB. Contiene lo que GitHub respondió
+sobre repositorios privados además de públicos, y se escribe con modo 600, como
+el fichero de estado.
+
+Borrarlo cuesta una pasada de cada familia a precio completo, el precio que
+pagaba cada reinicio antes de que existiera, y no pierde nada. Cada respuesta se
+vuelve a pedir, cada función rechazada se vuelve a preguntar, que es también la
+manera de que una función activada hoy se note antes de que acabe su día, los
+jobs de las ejecuciones más recientes se vuelven a listar una vez, y la primera
+pasada corre `totals` antes de las pull requests, diga lo que diga su cadencia,
+así que sus páginas se vuelven a dimensionar. Cuando `totals` no tocaba de
+todos modos, lo dice:
+
+```text
+level=INFO msg="no page sizes remembered, running totals before the pull requests it sizes"
+```
+
+Un fichero que no se carga entero, cortado, dañado o escrito en otro formato,
+no se lee en absoluto, con el aviso de arriba, y cuesta lo mismo; el siguiente
+guardado lo sobrescribe. Quiere la misma ruta persistente que los otros dos.
+
 ## `backfill`
 
 ```yaml
 backfill:
   since: 2y
+  jobs: true
 ```
 
-Solo se aplica a una ejecución lanzada con `-backfill`, y `-backfill-since` lo
-sobrescribe. Ver [relleno histórico](/ghchronicle/es/how/backfill/).
+Solo se aplica a una ejecución lanzada con `-backfill`, y `-backfill-since`
+sobrescribe `since`. Ver [relleno histórico](/ghchronicle/es/how/backfill/).
 
-Un relleno lleva un tercer fichero junto a `state_file`,
+`jobs`, activo salvo que valga `false`, dice si un relleno de `actions` lista
+los jobs de cada ejecución además de las ejecuciones, una petición por ejecución.
+Desactivado, lee solo las ejecuciones, una página de cien por petición: así se
+vuelven a leer las ejecuciones de un mismo segundo de las que una versión
+anterior a la 2.10.0 guardó una fila, sin volver a listar cada job (ver [volver a
+leer las ejecuciones](/ghchronicle/es/install/upgrading/#volver-a-leer-las-ejecuciones)).
+Desactivado, sigue listando los jobs de cada ejecución fallida, sin escribir
+ninguno, porque solo ese listado dice si la ejecución
+[ejecutó algún job](/ghchronicle/es/collectors/measurements/#integración-continua)
+(ver [una ejecución que nadie aprobó](/ghchronicle/es/install/upgrading/#una-ejecución-que-nadie-aprobó)).
+
+Un relleno lleva un fichero más junto a `state_file`,
 `<nombre>-progress.json`, donde anota lo que ya ha escrito para que una parada
 cueste un repositorio y no el recorrido entero. No hay nada que configurar:
 aparece cuando arranca un relleno, se borra cuando el recorrido llega al final,
 y una pasada normal ni lo escribe ni lo lee. Ver [pararlo, y
 retomarlo](/ghchronicle/es/how/backfill/#pararlo-y-retomarlo).
 
+## `advisories`
+
+```yaml
+advisories:
+  unpublished_details: false
+```
+
+Lo que las familias `advisories` y `reported` escriben de un advisory de
+seguridad que no se ha publicado: un reporte en triage, un borrador, o uno
+cerrado sin publicarse. Un advisory así describe una vulnerabilidad bajo
+embargo. Desactivado, que es el valor por defecto, su fila guarda el GHSA, el
+estado, la severidad, las puntuaciones, las fechas y la url, una página que solo
+pueden abrir su autor y los mantenedores del repositorio, y deja fuera
+`summary`, `cve`, `cwes`, `ecosystems` y `packages`. Lo mismo vale para el título
+del hilo de un advisory en el buzón, que es su resumen: la familia `notifs` lo
+escribe como `(security advisory)` salvo con esto activado, porque un hilo no
+dice si el advisory se ha publicado. Activado, los escribe como
+los de un advisory publicado. Actívalo solo donde cada almacén, dashboard y log
+en el que escribe el colector sea tan privado como el propio advisory. Ver las
+[medidas](/ghchronicle/es/collectors/measurements/#seguridad).
+
+## `migrate`
+
+```yaml
+migrate: auto
+```
+
+Lo que hace una ejecución que escribe en los almacenes, antes de su primera
+pasada, con un almacén que una versión anterior dejó con una forma que esta ya
+no escribe. `-migrate` imprime lo que cada almacén configurado guarda de cada
+cambio así; ver [Migraciones](/ghchronicle/es/install/upgrading/#migraciones).
+
+| Valor  | Qué hace un arranque                                                                                                                                                                                                                          |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `auto` | El valor por omisión. Aplica por su cuenta un cambio pendiente que no pierde nada, lo dice en `WARN`, vuelve a leer lo que despejó, y lo que una ejecución anterior despejó y no terminó de leer, y avisa de todos los demás en cada arranque |
+| `warn` | No aplica nada ni vuelve a leer nada, y avisa de cada cambio pendiente, y de cada almacén al que aún se le debe su historial, en cada arranque                                                                                                |
+
+Un cambio no pierde nada cuando se cumplen las tres cosas: GitHub todavía sirve
+toda la historia, así que volver a leerla trae de vuelta cada fila que guarda
+el almacén; las filas antiguas se apartan al menos 24 horas en vez de borrarse,
+que es lo que hacen InfluxDB 3, PostgreSQL y Elasticsearch; y todas las filas
+del almacén son de esta configuración, lo que se le pregunta al almacén. No hay
+valor que aplique el resto por su cuenta. Una ejecución de una sola vez,
+`-once` o `-backfill`, sobre un fichero de estado nuevo tampoco aplica nada por
+su cuenta: esa es cada ejecución de la Action sin un fichero de estado
+restaurado, cuyo registro de una relectura aún debida se va con su runner.
+Cada aviso nombra las dos órdenes, `-migrate` para el plan y `-migrate -yes`
+para aplicarlo, con el servicio parado. Cualquier otro valor se rechaza al
+arrancar.
+
+El servicio también tiene un bloqueo junto al fichero de estado,
+`<nombre>-lock`, mientras corre, que es lo que impide que `-migrate -yes`, y
+`-uninstall -yes` de los datos o del estado, cambien los almacenes bajo sus
+pies. No hay nada que configurar: sigue a
+`state_file`, el sistema operativo lo suelta acabe como acabe el proceso, y el
+fichero que queda solo nombra el último proceso que lo tuvo.
+
 ## Cuando está mal, lo dice al arrancar
 
 La configuración se valida antes de hacer la primera llamada, y los mensajes
 nombran la clave y lo que necesita.
 
-| Mensaje                                                               | Significa                                                          |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `github.token is empty and GITHUB_TOKEN is unset`                     | Exactamente lo que dice                                            |
-| `targets: set at least one of user, orgs or repos`                    | No hay nada que recoger                                            |
-| `sinks: enable at least one of ...`                                   | Una ejecución que recoge y tira casi nunca es lo que alguien quiso |
-| `every.families.<name>: unknown collector`                            | El nombre no es una familia. El mensaje lista las que existen      |
-| `sinks.influxdb: url and bucket are required`                         | Cada destino valida sus propias claves obligatorias y dice cuáles  |
-| `sinks.sql.dialect: "mysql" is not postgres, the only dialect so far` | El valor no es uno de los aceptados, y el mensaje los lista        |
+| Mensaje                                                               | Significa                                                                  |
+| --------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `github.token is empty and GITHUB_TOKEN is unset`                     | Exactamente lo que dice                                                    |
+| `state_file: "${X}/state.json" names ${X}, which is unset, ...`       | Una ruta nombra una variable sin valor: defínela, o escribe la ruta entera |
+| `targets: set at least one of user, orgs or repos`                    | No hay nada que recoger                                                    |
+| `sinks: enable at least one of ...`                                   | Una ejecución que recoge y tira casi nunca es lo que alguien quiso         |
+| `every.families.<name>: unknown collector`                            | El nombre no es una familia. El mensaje lista las que existen              |
+| `sinks.influxdb: url and bucket are required`                         | Cada destino valida sus propias claves obligatorias y dice cuáles          |
+| `sinks.sql.dialect: "mysql" is not postgres, the only dialect so far` | El valor no es uno de los aceptados, y el mensaje los lista                |
+| `migrate: "off" is not auto or warn`                                  | Lo mismo, para `migrate`                                                   |
 
 <Aside type="note" title="Una cadencia para una familia inexistente es fatal">
   `every` se comprueba contra la lista de colectores conocidos al arrancar en
@@ -196,3 +615,5 @@ nombran la clave y lo que necesita.
   fichero rotatorio.
 - [Elegir almacén](/ghchronicle/es/sinks/): el bloque `sinks`, una página por
   almacén.
+- [Dejar que el binario publique el dashboard](/ghchronicle/es/dashboards/#dejárselo-al-binario):
+  el bloque `grafana`.

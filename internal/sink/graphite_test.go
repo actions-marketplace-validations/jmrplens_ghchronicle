@@ -194,6 +194,43 @@ func TestGraphiteNodeKeepsExactlyTheCharactersAPathAllows(t *testing.T) {
 	}
 }
 
+// TestGraphiteKeepsAnEnvironmentSecretInOneNode is why an environment's
+// secret is named `<environment>:<NAME>` and not with a slash: the colon stays
+// in the node, so the two environments of kleidos that hold one name are two
+// paths a reader can still read the environment off, where a slash would have
+// become an underscore that a secret name may hold as well.
+func TestGraphiteKeepsAnEnvironmentSecretInOneNode(t *testing.T) {
+	p := Point{
+		Measurement: "gh_secret", Tags: map[string]string{
+			"owner": "jmrplens", "repo": "kleidos", "full_name": "jmrplens/kleidos",
+			"kind": "environment", "secret": "kleidos-dev:CLOUDFLARE_API_TOKEN",
+		},
+		Fields: map[string]any{"days_since_rotation": 15},
+	}
+	want := "github.secret.jmrplens_kleidos.environment.jmrplens.kleidos.kleidos-dev:CLOUDFLARE_API_TOKEN.days_since_rotation"
+	if got := graphitePath("github", p, "days_since_rotation"); got != want {
+		t.Errorf("path = %q\nwant %q", got, want)
+	}
+}
+
+// TestGraphiteKeepsAGitTagInOneNode: a tag's name carries dots and slashes,
+// which would otherwise split it into nodes and give each tag of a repository
+// a path of its own depth.
+func TestGraphiteKeepsAGitTagInOneNode(t *testing.T) {
+	for tag, node := range map[string]string{"v2.6.2": "v2_6_2", "release/1.0": "release_1_0"} {
+		p := Point{
+			Measurement: "gh_tag", Tags: map[string]string{
+				"owner": "jmrplens", "repo": "ghchronicle", "full_name": "jmrplens/ghchronicle", "tag": tag,
+			},
+			Fields: map[string]any{"tags": 1},
+		}
+		want := "github.tag.jmrplens_ghchronicle.jmrplens.ghchronicle." + node + ".tags"
+		if got := graphitePath("github", p, "tags"); got != want {
+			t.Errorf("path = %q\nwant %q", got, want)
+		}
+	}
+}
+
 // TestNewGraphiteFillsInOnlyWhatWasLeftOut gives a zero prefix, batch and
 // timeout their documented values and keeps the ones that were set.
 func TestNewGraphiteFillsInOnlyWhatWasLeftOut(t *testing.T) {
@@ -296,5 +333,63 @@ func TestGraphiteCountsAPartialFailureInPointsAndNotInLines(t *testing.T) {
 	}
 	if got := pointsSentBefore(ends, len(lines)-1); got != 99 {
 		t.Errorf("a failure on the last line counted %d points landed, want every point but that one", got)
+	}
+}
+
+// TestGraphiteLeavesOutOnlyTheIdsNoPathEverHeld: job_id, and a step's run_id,
+// first written by 2.10.0, and repo_id on the five account-wide measurements
+// 2.11.0 gave it, are no quantity and get no path; run_id on a run, suite_id
+// on a rule suite and repo_id on gh_repo, paths since the first release and
+// 2.9.0, keep theirs, or a series somebody charts would end.
+func TestGraphiteLeavesOutOnlyTheIdsNoPathEverHeld(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(1700000000, 0)
+	g := NewGraphite("127.0.0.1:1", "github", 1000, time.Second)
+	points := []Point{
+		{
+			Measurement: "gh_workflow_run", Tags: map[string]string{"workflow": "ci"},
+			Fields: map[string]any{"run_id": int64(7), "duration_s": 3}, Time: at,
+		},
+		{
+			Measurement: "gh_workflow_job", Tags: map[string]string{"job_name": "test"},
+			Fields: map[string]any{"run_id": int64(7), "job_id": int64(8), "duration_s": 2}, Time: at,
+		},
+		{
+			Measurement: "gh_workflow_step", Tags: map[string]string{"step": "build"},
+			Fields: map[string]any{"run_id": int64(7), "job_id": int64(8), "duration_s": 1}, Time: at,
+		},
+		{
+			Measurement: "gh_rule_suite", Tags: map[string]string{"result": "fail"},
+			Fields: map[string]any{"suite_id": int64(9), "suites": 1}, Time: at,
+		},
+		{
+			Measurement: "gh_repo", Tags: map[string]string{"full_name": "a/b"},
+			Fields: map[string]any{"repo_id": int64(10), "stars": 1}, Time: at,
+		},
+	}
+	for _, m := range []string{
+		"gh_star_given", "gh_external_contribution", "gh_upstream_repo",
+		"gh_discussion_comment", "gh_notification",
+	} {
+		points = append(points, Point{
+			Measurement: m, Tags: map[string]string{"full_name": "c/d"},
+			Fields: map[string]any{"repo_id": int64(11), "stars": 1}, Time: at,
+		})
+	}
+	lines, _ := g.render(points)
+	joined := strings.Join(lines, "")
+	for _, want := range []string{
+		"workflow_run.ci.run_id ", "workflow_job.test.run_id ", "rule_suite.fail.suite_id ",
+		"workflow_step.build.duration_s ", "repo.a_b.repo_id ",
+		"star_given.c_d.stars ", "notification.c_d.stars ",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("Graphite no longer writes %q:\n%s", want, joined)
+		}
+	}
+	for _, unwanted := range []string{".job_id ", "workflow_step.build.run_id ", ".c_d.repo_id "} {
+		if strings.Contains(joined, unwanted) {
+			t.Errorf("Graphite writes the id %q as a series:\n%s", unwanted, joined)
+		}
 	}
 }

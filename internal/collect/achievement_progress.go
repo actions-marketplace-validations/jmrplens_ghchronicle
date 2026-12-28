@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jmrplens/ghchronicle/v2/internal/ghapi"
@@ -35,6 +36,27 @@ type achievementRule struct {
 	// Thresholds are the counts at which tiers 1 to 4 begin: the badge
 	// itself, then bronze (x2), silver (x3) and gold (x4).
 	Thresholds [4]int
+	// Kept is a badge whose count the API can give lower than the one GitHub
+	// awarded the tier for, so the page's tier is a floor under it: see
+	// reached.
+	Kept bool
+}
+
+// reached is the count a rule is judged by: the API's, or for a Kept rule the
+// threshold of the tier the page shows where the API's is below it.
+//
+// Galaxy Brain counts every answer that was ever accepted, and the API lists
+// the ones accepted now. On 2026-12-17 GitHub awarded jmrplens the fourth tier
+// and its detail page named requarks/wiki#8078 as the "32nd accepted answer";
+// two days later that acceptance had been taken back, the API listed 31 and
+// the page still showed the tier. The tier is the proof that its threshold was
+// reached, and how many more were taken back GitHub does not say, so the
+// threshold is the least the count can be.
+func (r achievementRule) reached(count, pageTier int) int {
+	if !r.Kept || pageTier < 1 || pageTier > len(r.Thresholds) {
+		return count
+	}
+	return max(count, r.Thresholds[pageTier-1])
 }
 
 // achievementRules are the badges with tiers and their thresholds, in the
@@ -57,7 +79,7 @@ type achievementRule struct {
 // on the shelf or not and nothing more.
 var achievementRules = []achievementRule{
 	{Slug: "pull-shark", Name: "Pull Shark", Thresholds: [4]int{2, 16, 128, 1024}},
-	{Slug: "galaxy-brain", Name: "Galaxy Brain", Thresholds: [4]int{2, 8, 16, 32}},
+	{Slug: "galaxy-brain", Name: "Galaxy Brain", Thresholds: [4]int{2, 8, 16, 32}, Kept: true},
 	{Slug: "starstruck", Name: "Starstruck", Thresholds: [4]int{16, 128, 512, 4096}},
 	{Slug: "pair-extraordinaire", Name: "Pair Extraordinaire", Thresholds: [4]int{1, 10, 24, 48}},
 }
@@ -92,8 +114,12 @@ type achievementCounts struct {
 	// one point rather than read back from a store the collector does not
 	// have.
 	PullsMerged int
-	// Answers is the discussions whose accepted answer the account wrote,
-	// anywhere: the Galaxy Brain count, one discussion search.
+	// Answers is the accepted answers the account wrote, anywhere, that are
+	// still accepted: the Galaxy Brain count, before reached. It is the length
+	// of the list itself and not the search answered-by:, whose index leaves
+	// threads out: on 2026-12-19 the list held 31 and the search 29, without
+	// fosrl/pangolin#3698 and #3792, both answered and open, and between
+	// 2026-10-11 and 19 the search went from 21 down to 17 and back.
 	Answers int
 	// TopStars is the stars on the account's most starred repository of its
 	// own, forks left out: the Starstruck count.
@@ -107,20 +133,23 @@ type achievementCounts struct {
 	CreatedAt time.Time
 }
 
-// achievementCountsQuery is the three counts that search and one connection
-// answer in one query, for one point. The query is named so a fake can tell
-// it from the other searches.
-const achievementCountsQuery = `
-query achievementCounts($login: String!, $pulls: String!, $answers: String!) {
-  pulls: search(type: ISSUE, query: $pulls) { issueCount }
-  answers: search(type: DISCUSSION, query: $answers) { discussionCount }
-  user(login: $login) {
+// achievementCountsQuery is three counts that answer on their own, asked in
+// one query and in parts when GitHub gives up on it (see partedQuery). The
+// operation keeps its name, which is what the fake GitHub knows it by.
+var achievementCountsQuery = partedQuery{
+	name:  "achievementCounts",
+	decls: map[string]string{"login": gqlString, "pulls": gqlString},
+	parts: []queryPart{
+		{selection: `  pulls: search(type: ISSUE, query: $pulls) { issueCount }`, vars: []string{"pulls"}},
+		{selection: `  answers: user(login: $login) { repositoryDiscussionComments(onlyAnswers: true) { totalCount } }`, vars: []string{"login"}},
+		{selection: `  user(login: $login) {
     createdAt
     repositories(first: 1, ownerAffiliations: OWNER, isFork: false, orderBy: {field: STARGAZERS, direction: DESC}) {
       nodes { nameWithOwner stargazerCount }
     }
-  }
-}`
+  }`, vars: []string{"login"}},
+	},
+}
 
 // achievementUser is the account half of achievementCountsQuery: when it was
 // created, which bounds the walk, and the star counts the Starstruck tiers are
@@ -140,25 +169,26 @@ func (a Achievements) counts(ctx context.Context, c *ghapi.Client) (achievementC
 		Pulls struct {
 			IssueCount int `json:"issueCount"`
 		} `json:"pulls"`
-		Answers struct {
-			DiscussionCount int `json:"discussionCount"`
+		Answers *struct {
+			Comments struct {
+				TotalCount int `json:"totalCount"`
+			} `json:"repositoryDiscussionComments"`
 		} `json:"answers"`
 		User *achievementUser `json:"user"`
 	}
 	vars := map[string]any{
-		"login":   a.Login,
-		"pulls":   "type:pr author:" + a.Login + " is:merged",
-		"answers": "answered-by:" + a.Login,
+		"login": a.Login,
+		"pulls": "type:pr author:" + a.Login + " is:merged",
 	}
-	if err := c.GraphQL(ctx, achievementCountsQuery, vars, &res); err != nil {
+	if err := achievementCountsQuery.ask(ctx, c, vars, &res); err != nil {
 		return achievementCounts{}, err
 	}
-	if res.User == nil {
+	if res.User == nil || res.Answers == nil {
 		return achievementCounts{}, fmt.Errorf("achievement counts: no user %q in the answer", a.Login)
 	}
 	out := achievementCounts{
 		PullsMerged: res.Pulls.IssueCount,
-		Answers:     res.Answers.DiscussionCount,
+		Answers:     res.Answers.Comments.TotalCount,
 		CreatedAt:   res.User.CreatedAt,
 	}
 	if len(res.User.Repositories.Nodes) > 0 {
@@ -170,12 +200,19 @@ func (a Achievements) counts(ctx context.Context, c *ghapi.Client) (achievementC
 // coauthoredPullsQuery is one page of the merged pull requests of the
 // account in public repositories, with every commit message the badge could
 // be reading: the commits of the pull request and the merge commit, which
-// is where a squash merge keeps the trailers of the commits it folded.
+// is where a squash merge keeps the trailers of the commits it folded, and
+// when it merged, which is what tells the days a pass settles from the one
+// still being merged into.
 //
 // Measured on 2026-09-12 against the live API: a page of a hundred with
 // their first hundred commits each costs one point, the same as a page of
 // fifty, because the gateway prices a search by its own page and not by the
-// commit connections under it.
+// commit connections under it. The messages are most of the bytes, and the
+// other way to see a co-author costs more where it matters: asking each
+// commit for the count of its authors, which lists co-authors, answered the
+// same page of a hundred in 27 KB where the messages took 968 KB, and cost
+// 102 points where they cost one (measured on 2026-09-27). Nor does asking
+// for gzip help: the same answer came back uncompressed.
 const coauthoredPullsQuery = `
 query coauthoredPulls($query: String!, $first: Int!, $after: String) {
   search(type: ISSUE, query: $query, first: $first, after: $after) {
@@ -183,12 +220,94 @@ query coauthoredPulls($query: String!, $first: Int!, $after: String) {
     pageInfo { hasNextPage endCursor }
     nodes {
       ... on PullRequest {
+        id
+        mergedAt
         mergeCommit { message }
-        commits(first: 100) { totalCount nodes { commit { message } } }
+        commits(first: 100) { totalCount pageInfo { hasNextPage endCursor } nodes { commit { message } } }
       }
     }
   }
 }`
+
+// coauthoredCommitsField is the next hundred commits of one pull request the
+// search page left unread, by its node id, aliased so that one query reads
+// the next page of several.
+const coauthoredCommitsField = `
+  p%[1]d: node(id: $id%[1]d) { ... on PullRequest { commits(first: 100, after: $after%[1]d) { pageInfo { hasNextPage endCursor } nodes { commit { message } } } } }`
+
+// coauthoredFollowBatch is how many pull requests one query reads the next
+// hundred commits of. A search page of a hundred pull requests with a hundred
+// commits each is what the gateway can refuse, which the walk answers by
+// halving it; ten is a tenth of that at most, and a refused query leaves only
+// its ten as floors.
+const coauthoredFollowBatch = 10
+
+// coauthoredRule is the version of the rule the Pair Extraordinaire count is
+// made by: which pull requests the walk asks for and what in them it reads
+// as a co-author. A tally kept under another version counted something else,
+// and adding this rule's days to it would mix the two, so it is walked again
+// whole. Raise it with any change to the search, the trailer or the commits
+// read. 2 reads every commit of a pull request, where 1 read the first
+// hundred and kept a tally whose floor 2 can settle.
+const coauthoredRule = 2
+
+// coauthoredWholeEvery is how many days a tally is added to before the whole
+// history is walked again. Adding only ever raises the count, and it can go
+// down: a repository made private or deleted takes its pull requests out of
+// is:public, and only a walk over the whole range sees them gone. A week is
+// how long a count that fell is shown too high, against a whole walk that
+// transfers what about seventy passes adding one day do, or two days of the
+// hourly passes that walk the day in progress (measured below).
+const coauthoredWholeEvery = 7
+
+// CoauthoredTally is the Pair Extraordinaire count as far as it is settled,
+// kept in the state file so that the next pass walks the pull requests merged
+// since instead of the account's whole history.
+//
+// The whole history, walked every day, was 34 or 35 queries and 18 to 24 MB
+// on each daily pass from 2026-09-20 to 2026-09-27, measured on the production
+// proxy's log for an account with 2,315 public merged pull requests: 127 of
+// the 410 MB the service transferred from the 20th to the 26th, to count one
+// number, and growing with each pull request merged. Run live on 2026-09-27
+// over the last one, two and four days, a pass was the counts query and one
+// page of the walk, 54 KB, 333 KB and 874 KB in two to three seconds, where
+// the whole walk was 35 queries, 23.7 MB and 94 seconds. The one-day figure
+// is from before 09:05 UTC: the hourly passes the production proxy logged
+// later the same day, from 12:44 to 18:43 UTC, walked 468 to 513 KB each,
+// since a pass walks the day in progress and the day had merged more.
+type CoauthoredTally struct {
+	// Count is the co-authored pull requests merged on or before Through.
+	Count int `json:"count"`
+	// Through is the last UTC day Count covers: the day before the pass that
+	// settled it. The day a pass is made on is still being merged into, so
+	// its pull requests are in that day's row and not here, and the next
+	// pass walks the day again.
+	Through time.Time `json:"through"`
+	// Truncated and Capped are what of Count is a floor, as coauthoredWalk
+	// says it, kept so a pass that adds to a floor still says it is one.
+	Truncated int  `json:"truncated,omitempty"`
+	Capped    bool `json:"capped,omitempty"`
+	// Rule is the coauthoredRule Count was made by.
+	Rule int `json:"rule"`
+	// WalkedWhole is the UTC day the whole history was last walked.
+	WalkedWhole time.Time `json:"walked_whole"`
+}
+
+// coauthoredBase is where a pass starts from: the tally an earlier pass left
+// and the day after the last it covers, or nothing and the account's first
+// day when the whole history is due.
+func (a Achievements) coauthoredBase(created, day time.Time) (base CoauthoredTally, from time.Time) {
+	if a.Coauthored != nil && !a.Whole {
+		t := *a.Coauthored
+		// A Through on or after today is a clock that went back; the tally
+		// cannot say which of its days are still to come.
+		if t.Rule == coauthoredRule && !t.Through.IsZero() && t.Through.Before(day) &&
+			day.Before(t.WalkedWhole.AddDate(0, 0, coauthoredWholeEvery)) {
+			return t, t.Through.AddDate(0, 0, 1)
+		}
+	}
+	return CoauthoredTally{Rule: coauthoredRule, WalkedWhole: day}, created.UTC().Truncate(oneDay)
+}
 
 // coauthoredBy is the trailer GitHub reads a co-author from, at the start of
 // a line of the commit message, in any case.
@@ -205,25 +324,65 @@ const searchCap = 1000
 // carry the trailer.
 //
 // Search stops at a thousand results, so the walk is over ranges of merge
-// dates: the whole life of the account first, and a range that holds more
-// than a thousand is split in two by date and each half asked again. Each
-// page and each split costs one point; measured on 2026-09-12 over the
-// 1,767 public merged pull requests of an account created in 2017, the
-// walk was 31 queries in 68 seconds, 32 points for the day with the counts
-// query beside it.
+// dates: the range asked first, and a range that holds more than a thousand
+// is split in two by date and each half asked again. Each page and each split
+// costs one point; measured on 2026-09-12 over the 1,767 public merged pull
+// requests of an account created in 2017, the whole life of the account was
+// 31 queries in 68 seconds, 32 points for the day with the counts query
+// beside it. A merged: range is of UTC days, which is what lets a pass
+// settle a day by the clock: measured on 2026-09-27 over the pull requests
+// merged from the 24th to the 26th, one merged at 00:05Z is in its own date
+// and not in the day before, and one merged at 23:18Z in its own and not in
+// the day after, which leaves no time zone standing but UTC's.
 type coauthoredWalk struct {
 	login string
-	// pulls is the count so far, and queries what the walk has cost.
-	pulls, queries int
+	// today is the start of the UTC day the pass is made on. What merged
+	// before it is settled, and what merged on it is counted for today's row
+	// and walked again by the next pass.
+	today time.Time
+	// pulls is the count so far, settled the part of it merged before today,
+	// and queries what the walk has cost.
+	pulls, settled, queries int
 	// capped is set when one day alone held more than a thousand merged
 	// pull requests, which no range can split further: the count is then a
 	// floor.
 	capped bool
-	// truncated is how many pull requests had more commits than one page
-	// carries and no trailer in the ones read, nor in their merge commit: a
-	// trailer past the hundredth commit is not seen, and the count is a
-	// floor by that many at most.
-	truncated int
+	// truncated is how many pull requests had more commits than the search
+	// page carries, no trailer in the ones read nor in their merge commit,
+	// and the rest of their commits not read, because the query that asked
+	// for them failed: a trailer among those is not seen, and the count is a
+	// floor by that many at most. settledTruncated is the part of it merged
+	// before today.
+	truncated, settledTruncated int
+}
+
+// unreadPull is a pull request whose commits run past what has been read,
+// with no trailer in them nor in its merge commit: where the rest begin, and
+// whether it merged before today.
+type unreadPull struct {
+	id, after string
+	settled   bool
+}
+
+// coauthoredCommits is one page of a pull request's commits.
+type coauthoredCommits struct {
+	TotalCount int      `json:"totalCount"`
+	PageInfo   pageInfo `json:"pageInfo"`
+	Nodes      []struct {
+		Commit struct {
+			Message string `json:"message"`
+		} `json:"commit"`
+	} `json:"nodes"`
+}
+
+// coauthored is whether a trailer is in any of the page's commits.
+func (c *coauthoredCommits) coauthored() bool {
+	for i := range c.Nodes {
+		if coauthoredBy.MatchString(c.Nodes[i].Commit.Message) {
+			return true
+		}
+	}
+	return false
 }
 
 // oneDay is the granularity of a merged: range.
@@ -235,17 +394,12 @@ type coauthoredPage struct {
 		IssueCount int      `json:"issueCount"`
 		PageInfo   pageInfo `json:"pageInfo"`
 		Nodes      []struct {
+			ID          string    `json:"id"`
+			MergedAt    time.Time `json:"mergedAt"`
 			MergeCommit *struct {
 				Message string `json:"message"`
 			} `json:"mergeCommit"`
-			Commits struct {
-				TotalCount int `json:"totalCount"`
-				Nodes      []struct {
-					Commit struct {
-						Message string `json:"message"`
-					} `json:"commit"`
-				} `json:"nodes"`
-			} `json:"commits"`
+			Commits coauthoredCommits `json:"commits"`
 		} `json:"nodes"`
 	} `json:"search"`
 }
@@ -277,7 +431,9 @@ func (w *coauthoredWalk) walk(ctx context.Context, c *ghapi.Client, from, to tim
 			}
 			w.capped = true
 		}
-		w.count(res)
+		if unreadErr := w.follow(ctx, c, w.count(res)); unreadErr != nil {
+			return unreadErr
+		}
 		got += len(res.Search.Nodes)
 		if !res.Search.PageInfo.HasNextPage || got >= searchCap {
 			return nil
@@ -305,23 +461,130 @@ func (w *coauthoredWalk) page(ctx context.Context, c *ghapi.Client, from, to tim
 }
 
 // count reads a page: a pull request counts once when its merge commit or
-// any commit read carries the trailer.
-func (w *coauthoredWalk) count(res *coauthoredPage) {
+// any commit read carries the trailer. It hands back the ones whose commits
+// run past the page with no trailer so far, for follow to read on.
+func (w *coauthoredWalk) count(res *coauthoredPage) (unread []unreadPull) {
 	for i := range res.Search.Nodes {
 		n := &res.Search.Nodes[i]
-		found := n.MergeCommit != nil && coauthoredBy.MatchString(n.MergeCommit.Message)
-		for j := range n.Commits.Nodes {
-			if found {
-				break
-			}
-			found = coauthoredBy.MatchString(n.Commits.Nodes[j].Commit.Message)
-		}
+		settled := n.MergedAt.Before(w.today)
 		switch {
-		case found:
-			w.pulls++
-		case n.Commits.TotalCount > len(n.Commits.Nodes):
-			w.truncated++
+		case n.MergeCommit != nil && coauthoredBy.MatchString(n.MergeCommit.Message), n.Commits.coauthored():
+			w.found(settled)
+		case n.Commits.TotalCount <= len(n.Commits.Nodes):
+		case n.ID != "" && n.Commits.PageInfo.HasNextPage && n.Commits.PageInfo.EndCursor != "":
+			unread = append(unread, unreadPull{id: n.ID, after: n.Commits.PageInfo.EndCursor, settled: settled})
+		default:
+			w.floor(settled)
 		}
+	}
+	return unread
+}
+
+// follow reads the commits of each unread pull request a hundred at a time,
+// several pull requests to a query, until it finds a trailer or the commits
+// run out. Measured on 2026-09-28 on the production account, whose three pull
+// requests over a hundred commits had made its count a floor on every pass:
+// two queries of one point each, 77 KB and 44 KB, read the rest of their
+// commits, and found no trailer in any. A query that fails leaves its pull
+// requests as floors, as they were when nothing past the first page was
+// asked for; one cut short by the pass itself fails the walk.
+func (w *coauthoredWalk) follow(ctx context.Context, c *ghapi.Client, unread []unreadPull) error {
+	for len(unread) > 0 {
+		batch := unread[:min(len(unread), coauthoredFollowBatch)]
+		unread = unread[len(batch):]
+		pages, err := w.commits(ctx, c, batch)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			for _, u := range batch {
+				w.floor(u.settled)
+			}
+			continue
+		}
+		for i, u := range batch {
+			switch page := pages[i]; {
+			case page == nil:
+				w.floor(u.settled)
+			case page.coauthored():
+				w.found(u.settled)
+			case page.PageInfo.HasNextPage && page.PageInfo.EndCursor != "":
+				unread = append(unread, unreadPull{id: u.id, after: page.PageInfo.EndCursor, settled: u.settled})
+			}
+		}
+	}
+	return nil
+}
+
+// commits asks for the next hundred commits of each pull request of the
+// batch, in one query, and hands back each page in the batch's order, nil
+// for a pull request the answer does not carry. A batch GitHub gave up on, or
+// answered with its resource limit, is asked again in halves, down to one
+// pull request a query, as aliasBatch asks a batch of repositories.
+func (w *coauthoredWalk) commits(ctx context.Context, c *ghapi.Client, batch []unreadPull) ([]*coauthoredCommits, error) {
+	pages, err := w.commitsOnce(ctx, c, batch)
+	if err == nil || len(batch) < 2 {
+		return pages, err
+	}
+	if !askedTooMuch(err) {
+		return pages, err
+	}
+	half := len(batch) / 2
+	first, err := w.commits(ctx, c, batch[:half])
+	if err != nil {
+		return nil, err
+	}
+	rest, err := w.commits(ctx, c, batch[half:])
+	if err != nil {
+		return nil, err
+	}
+	return append(first, rest...), nil
+}
+
+// commitsOnce is commits asked as one query, whatever its size.
+func (w *coauthoredWalk) commitsOnce(ctx context.Context, c *ghapi.Client, batch []unreadPull) ([]*coauthoredCommits, error) {
+	var params, fields strings.Builder
+	vars := map[string]any{}
+	for i, u := range batch {
+		if i > 0 {
+			params.WriteString(", ")
+		}
+		fmt.Fprintf(&params, "$id%[1]d: ID!, $after%[1]d: String!", i)
+		fmt.Fprintf(&fields, coauthoredCommitsField, i)
+		vars[fmt.Sprintf("id%d", i)] = u.id
+		vars[fmt.Sprintf("after%d", i)] = u.after
+	}
+	w.queries++
+	var res map[string]*struct {
+		Commits *coauthoredCommits `json:"commits"`
+	}
+	query := "query coauthoredCommits(" + params.String() + ") {" + fields.String() + "\n}"
+	if err := c.GraphQL(ctx, query, vars, &res); err != nil {
+		return nil, err
+	}
+	pages := make([]*coauthoredCommits, len(batch))
+	for i := range batch {
+		if node := res[fmt.Sprintf("p%d", i)]; node != nil {
+			pages[i] = node.Commits
+		}
+	}
+	return pages, nil
+}
+
+// found counts a co-authored pull request, and settles it when it merged
+// before today.
+func (w *coauthoredWalk) found(settled bool) {
+	w.pulls++
+	if settled {
+		w.settled++
+	}
+}
+
+// floor counts a pull request the walk could not read to the end.
+func (w *coauthoredWalk) floor(settled bool) {
+	w.truncated++
+	if settled {
+		w.settledTruncated++
 	}
 }
 
@@ -338,9 +601,9 @@ func (a Achievements) progressPoints(earned []achievement, counts achievementCou
 	}
 	var points []sink.Point
 	for _, rule := range achievementRules {
-		count := rule.count(counts)
-		tier, next := tierOf(count, rule.Thresholds)
 		card, present := onPage[rule.Slug]
+		count := rule.reached(rule.count(counts), card.Tier)
+		tier, next := tierOf(count, rule.Thresholds)
 		name := rule.Name
 		if present {
 			name = card.Name

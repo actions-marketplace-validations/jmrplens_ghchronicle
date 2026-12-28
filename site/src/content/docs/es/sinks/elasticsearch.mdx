@@ -78,6 +78,14 @@ misma ventana de tráfico de catorce días cada seis horas reemplaza catorce
 documentos en vez de añadir otros catorce, que es la misma convergencia que
 InfluxDB da de balde.
 
+La única diferencia es que `index` sustituye un documento entero, donde InfluxDB
+y PostgreSQL funden los campos de una fila posterior en la que ya tienen. Un
+campo que una escritura posterior no lleva se pierde aquí: un relleno histórico
+de `commits` no escribe puerta en un commit antiguo cuyas comprobaciones GitHub
+ya no sirve, así que InfluxDB y PostgreSQL conservan la puerta que tenían y
+Elasticsearch la pierde, y el dashboard cuenta la puerta de ese commit como
+`unknown`.
+
 <Aside
   type="caution"
   title="Una petición bulk responde 200 aunque fallen elementos"
@@ -91,11 +99,19 @@ InfluxDB da de balde.
 ## No se escribe ningún mapping
 
 El destino no crea plantilla de índice. El mapping dinámico da a cada campo de
-texto un subcampo `.keyword`, que es sobre lo que agrega el dashboard.
+texto un subcampo `.keyword`, que es sobre lo que agrega el dashboard, y toma el
+tipo de un campo del primer documento que lo lleva, así que el destino escribe
+un float entero como `10.0`: escrito como `10`, como hacía ghchronicle hasta la
+2.8.1, queda mapeado como `long`, y todo valor fraccionario que se sume después
+sobre ese campo se trunca. Un índice mapeado entonces conserva su mapping hasta
+que se recrea.
 
 Si quieres mappings explícitos, crea las plantillas de índice antes de la
 primera escritura. Nada del destino depende de ellas; solo la elección de
-`.keyword` en los paneles.
+`.keyword` en los paneles. [`-migrate`](#qué-hace-aquí-una-migración) lee el
+mapping antes de preguntar de quién son las filas de un índice, así que una
+plantilla que mapea las cadenas como `keyword`, sin subcampo `.keyword`, se lee
+del propio campo.
 
 ## El dashboard
 
@@ -104,13 +120,150 @@ de InfluxDB, como filtros Lucene y agregaciones sobre **un solo** datasource
 apuntando a `<prefijo>-*`, porque cada objetivo nombra su propio índice en su
 consulta.
 
-Pon el campo de tiempo del datasource a `@timestamp`. Una tabla por elemento
-allí son los documentos más nuevos en sí; todo lo demás es una agregación por
-cubos. OpenSearch funciona con el mismo plugin.
+Los paneles leen el prefijo por omisión, `ghchronicle`, y ningún otro: con otro
+prefijo el dashboard sale vacío, y publicarlo imprime un aviso. `-setup`
+escribe `ghchronicle`; ejecutado sobre una configuración que nombra otro
+prefijo, como la que escribía `-setup` de la 2.4.0 a la 2.8.0
+(`ghchronicle-`, que con el guion propio del destino da
+`ghchronicle--gh_repo`), lo dice y conserva ese
+prefijo salvo que se le diga otra cosa, porque las filas ya guardadas no se
+vuelven a enviar a índices nuevos: moverlas es reindexar cada índice a su
+nombre nuevo. Pon el campo de
+tiempo del datasource a `@timestamp`; el que crea ghchronicle ya lo lleva. Una
+tabla por elemento allí son los documentos más nuevos en sí, o el más nuevo de
+cada elemento cuando un elemento tiene varios; todo lo demás es una agregación
+por cubos. OpenSearch funciona con el mismo plugin.
+
+Hay dos cosas que una consulta no puede hacer allí, y los paneles que las
+necesitan lo dicen. No puede unir dos índices, así que Work elsewhere no tiene
+columna Stars y el perfil de comunidad conserva la bandera de plantilla de
+issue de la API en vez del número de plantillas. Y no puede preguntar por una
+ventana mientras lee otra: el Overview y Every repository, ever cuentan un
+repositorio archivado que el filtro por omisión aparta por sus documentos de
+los últimos siete días, donde los almacenes SQL preguntan si el colector lo
+sigue escribiendo, así que un rango que terminó hace más de una semana deja
+fuera esos repositorios.
+
+## Qué hace aquí una migración
+
+Cuando una versión cambia aquello por lo que se identifican los documentos de
+una medida, [`-migrate`](/ghchronicle/es/install/upgrading/#migraciones)
+encuentra los documentos de la forma antigua contando los que llevan la
+etiqueta antigua, y aplicar el cambio aparta el índice en tres pasos.
+**Medido contra Elasticsearch 9.5.3**:
+
+1. El índice deja de aceptar escrituras, con `PUT <índice>/_block/write`.
+2. Se clona a `<índice>-<instante>`, el instante en UTC y en minúsculas, como
+   exige el nombre de un índice, por ejemplo
+   `ghchronicle-gh_discussion_comment-20261001t091004`, y el clon tiene que
+   tener tantos documentos como el índice antes de que ocurra nada más.
+3. Se borra el índice, y la siguiente escritura del destino lo crea de nuevo,
+   con un mapping propio.
+
+Antes de aplicar el cambio, el plan pregunta de quién son las filas del índice
+y a qué repositorios pertenecen, con una agregación terms sobre el campo que el
+mapping deje agregar: el subcampo `.keyword` que da el mapping dinámico a una
+cadena, o el propio campo donde una plantilla lo mapea como `keyword`. Los
+buckets tienen que sumar todos los documentos que tienen el campo, o la
+respuesta no se acepta: medido en 9.5.3, una agregación sobre `user.keyword` en
+un índice cuya plantilla mapeaba `user` como `keyword` respondió sin buckets y
+sin error, lo que se leía como un índice sin filas de nadie más, y un valor que
+pasa del `ignore_above` del subcampo tampoco está en ningún bucket. Un
+documento sin el campo es una fila que no nombra a nadie, y el plan lo dice
+así.
+
+Un paso que falla antes del borrado vuelve a quitar el bloqueo de escritura,
+así que un clúster que rechazó el clon sigue aceptando las escrituras del
+destino, y el cambio sigue pendiente con la razón del clúster. Un borrado que
+falla se vuelve a mirar antes de deshacer nada: medido a través de un proxy que
+respondió 502 a un borrado que el clúster llevó a cabo, el índice ya no
+estaba, así que el clon, la única copia de sus documentos, se conserva y el
+cambio se registra como aplicado; solo a un índice que sigue ahí se le quita el
+bloqueo y se le borra el clon. La clave de API
+necesita los privilegios `manage` y `delete_index` sobre los índices del
+prefijo; una clave que solo puede escribir se rechaza así.
+
+El clon conserva el bloqueo de escritura, y ghchronicle lo borra cuando lleva
+24 horas guardado: tras una pasada del servicio, en el siguiente arranque de
+cualquier ejecución o en el siguiente `-migrate -yes`. Hasta entonces, deshacer
+el cambio es borrar el índice nuevo y clonar la copia de vuelta con su nombre.
+Toda consulta del dashboard que se distribuye nombra su índice entero,
+`_index:ghchronicle-gh_discussion_comment`, así que ningún panel lee el clon:
+la consulta de un panel sobre `ghchronicle-*` contó el único documento nuevo y
+no los tres del clon. Una data view de Kibana sobre el mismo patrón sin ese
+filtro sí lo lee, durante el día que se guarda.
+
+**Lo que GitHub ya no sirve se traslada desde el clon** en un cambio cuyas
+etiquetas antiguas se dicen como campos en la forma nueva, como las alertas de
+Dependabot de la 2.9.0. Al terminar la relectura, el clon y el índice se
+comparan elemento a elemento, se buscan en el clon los documentos de los
+elementos que le faltan al índice, por sus campos keyword, y el destino los
+escribe con la forma nueva,
+con el id que esa forma les da: en la batería en contenedores, una alerta que la
+relectura no escribió volvió con su severidad, su relación y su alcance como
+campos. Un número de un documento es un float cuando su texto lleva punto o
+exponente, diga lo que diga el mapping: hasta la 2.8.1 el destino escribía un
+float de 7 como `7`, así que un campo float cuyo primer documento era entero
+queda mapeado como `long` y conserva 8.2 en la fuente. Un número entero es float
+solo donde el mapping lo dice, y se vuelve a escribir como `7.0` ahí y como `7`
+donde el clon lo mapeó como `long`. Un traslado que falla deja la relectura pendiente, y el clon no
+se borra mientras lo esté.
+
+**El movimiento de la 2.10.0 escribe antes de borrar.** Una ejecución o un job
+guardado en su segundo se mueve a un instante propio (ver [A la
+2.10.0](/ghchronicle/es/install/upgrading/#a-la-2100)) solo con `-migrate -yes`,
+nunca en un arranque. El índice se bloquea, se clona a `<índice>-<instante>` y se
+desbloquea; los documentos de un segundo entero, encontrados con un script sobre
+`@timestamp`, se leen desde un punto en el tiempo de mil en mil, y cada uno se
+escribe en su instante propio con el id que le da el sink, con `create`, así que
+un documento que una pasada ya escribió ahí se conserva. Solo se borran los
+documentos cuyo nuevo se aceptó, una página cada vez, y una escritura rechazada
+no borra nada. ghchronicle borra el clon 24 horas después. A un clúster que
+rechaza los scripts no se le puede preguntar si el movimiento se debe, y el plan
+lo dice.
+
+**Una poda borra por el id que leyó.** Las filas que una versión ya no escribe,
+cada una solo donde el índice guarda el documento que la sustituye, las quita
+`-migrate -yes` solo, nunca un arranque. Los documentos se encuentran con
+agregaciones compuestas y se leen desde un punto en el tiempo, y cada uno se
+borra por el `_id` con el que se leyó, nunca por uno calculado de nuevo a partir
+de sus valores. Se cuentan antes, y un índice que no guarda ninguno no se clona;
+si no, el índice se bloquea, se clona a `<índice>-<instante>` y se desbloquea,
+los documentos se borran de mil en mil por petición bulk, y se vuelven a contar:
+no puede quedar ninguno. ghchronicle borra el clon 24 horas después.
+
+**Los duplicados de un repositorio renombrado se borran igual.** Los
+documentos de un nombre antiguo cuyo instante y cada una de cuyas otras
+etiquetas también tiene el nombre nuevo los borra solo `-migrate -yes`, después
+de que GitHub diga que el nombre antiguo sigue llevando al mismo repositorio,
+desde el mismo clon que cualquier poda del índice. Un arranque pregunta por los
+nombres de cada id en los últimos treinta días solo con GET: [lo que deja un
+repositorio renombrado](/ghchronicle/es/install/upgrading/#lo-que-deja-un-repositorio-renombrado).
+
+**Una reforma escribe antes de borrar.** Cuando una versión convierte
+etiquetas en campos (ver [qué hace una reforma en cada
+almacén](/ghchronicle/es/install/upgrading/#qué-hace-una-reforma-en-cada-almacén)),
+solo `-migrate -yes`, nunca un arranque, cuenta los documentos que guardan una
+etiqueta antigua, y un índice que no guarda ninguno no se clona; si no, se
+clona a `<índice>-<instante>`, y cada documento se lee desde un punto en el
+tiempo, en el orden de su instante. Los documentos de cada identidad nueva que
+guardan una etiqueta antigua se pliegan en el único documento del `_id` nuevo
+de la identidad, escrito con `create`, donde un 409 es un documento que una
+pasada escribió ahí después, o escrito encima donde el documento que ya está
+tiene la forma nueva y el plegado cuenta o junta lo que guardaba otro; solo
+entonces se borra cada documento antiguo, por el `_id` con el que se leyó. El
+índice se vuelve a contar, y ningún documento puede guardar una etiqueta
+antigua. Una ejecución cortada entre una escritura y su borrado deja las dos
+formas de esas identidades, que la siguiente vuelve a plegar; donde las filas
+cuentan varios elementos, un documento escrito encima cuenta entonces los
+antiguos una segunda vez hasta que se vuelven a leer, y el clon los guarda como
+estaban. ghchronicle borra el clon 24 horas después. Hasta que el índice se
+reforma, al sink se le entrega cada etiqueta antigua devuelta desde su campo,
+así que un documento conserva el `_id` que tenía.
 
 ## Por dónde seguir
 
-- [Elegir almacén](/ghchronicle/es/sinks/) compara Elasticsearch con los otros nueve, y
+- [Elegir almacén](/ghchronicle/es/sinks/) compara Elasticsearch con los demás, y
   lleva el registro de escrituras que todos comparten.
 - [Los dashboards](/ghchronicle/es/dashboards/) dice cuál de los cinco se dibuja
   contra cada almacén, y en qué se convierte un panel que un almacén no puede

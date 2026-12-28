@@ -50,43 +50,88 @@ type conditionalColumn struct{ column, measurement, writtenIn, when string }
 // those are. `.github/RELEASING.md` names the handful an ordinary account
 // meets, and the live check finds them for whichever account it is pointed at.
 var conditionalColumns = []conditionalColumn{
+	{"actions_repositories", "gh_org_policy", "orgs.go", "the organization answers its Actions permissions, which an owner alone may read"},
 	{"advanced", "gh_fork", "community.go", "the fork has ever been pushed to"},
 	{"age_days", "gh_sponsors_tier", "account.go", "GitHub dated the tier"},
 	{"age_days", "gh_star_list", "account.go", "GitHub dated the list"},
 	{"age_days_at_archive", "gh_repo_archived", "totals.go", "the archived repository has a creation date to subtract from"},
+	{"allowed_actions", "gh_org_policy", "orgs.go", "the organization answers its Actions permissions, which an owner alone may read"},
+	{"amount_cents", "gh_sponsors_activity", "sponsors_activity.go", "the activity names a tier"},
 	{"amount_cents", "gh_sponsorship", "account.go", "the sponsorship names a tier"},
 	{"author_association", "gh_pull_request", "pulls.go", "GitHub sent one"},
+	{"can_approve_pr", "gh_org_policy", "orgs.go", "the organization answers its workflow token settings, which an owner alone may read"},
+	{"cert_days_left", "gh_pages", "repoinventory.go", "a Pages site has a certificate GitHub names an expiry for, which a site under github.io, served on GitHub's own certificate, never has"},
 	{"commits", "gh_contribution_repo", "account.go", "the contribution kind is commits"},
+	{"copilot_active", "gh_org", "orgs.go", "the token is one of the organization's owners and it has Copilot"},
+	{"copilot_seats", "gh_org", "orgs.go", "the token is one of the organization's owners and it has Copilot"},
 	{"cvss", "gh_dependabot_alert_item", "security.go", "the advisory carries a v3 score, a zero not being a score the scale gives out"},
 	{"cvss_v4", "gh_dependabot_alert_item", "security.go", "the advisory carries a v4 score"},
 	{"days_since_add", "gh_star_list", "account.go", "something has been added to the list"},
 	{"days_since_commit", "gh_branch", "branches.go", "the ref points at a commit rather than at a tag or a tree"},
 	{"days_since_push", "gh_pinned_item", "account.go", "the pinned item is a repository that has been pushed to"},
 	{"days_since_use", "gh_deploy_key", "settings.go", "the deploy key has ever been used"},
-	{"days_since_use", "gh_key", "profile.go", "the SSH key has ever been used"},
+	{"days_since_use", "gh_key", "profile.go", "the SSH authentication key has ever been used"},
 	{"days_to_expiry", "gh_key", "profile.go", "the GPG key has an expiry"},
+	{"dependabot_access", "gh_org_policy", "orgs.go", "the organization answers what Dependabot may reach, which an owner alone may read"},
+	{"disk_usage_kb", "gh_account", "account.go", "GET /user is the token's own account and serves the number"},
+	{"duration_seconds", "gh_workflow_run", "actions.go", "the run lasted no longer than a run can, or GitHub answered the timing of one that seems to, which is every run but one GitHub moved whose timing it refused, and the run is not a failure that ran no job (jobless)"},
 	{"environment_url", "gh_deployment", "deployments.go", "the deployment status carried one"},
+	{"fork_pr_approval", "gh_org_policy", "orgs.go", "the organization answers its fork pull request approval policy, which an owner alone may read"},
+	{"fork_pr_secrets", "gh_org_policy", "orgs.go", "the organization answers the private fork settings, which a plan without private repositories may not"},
+	{"gate", "gh_commit", "commits.go", "GitHub answers the commit's checks, or it was made within the thirty days a sweep reads; GitHub forgets the checks of older commits, so a backfill of them writes none"},
 	{"headline", "gh_workflow_run", "actions.go", "the run carries its head commit's message"},
 	{"image", "gh_achievement_progress", "achievement_progress.go", "the badge card has an image and its tiers agree with the count"},
+	{"immutable_releases", "gh_org_policy", "orgs.go", "the organization answers its immutable releases setting, which an owner alone may read"},
 	{"label_names", "gh_issue", "pulls.go", "the issue carries at least one label"},
 	{"label_names", "gh_pull_request", "pulls.go", "the pull request carries at least one label"},
-	{"never_used", "gh_key", "profile.go", "the SSH key has never been used, the other side of days_since_use"},
+	{"never_used", "gh_key", "profile.go", "the SSH authentication key has never been used, the other side of days_since_use"},
 	{"next_threshold", "gh_achievement_progress", "achievement_progress.go", "the badge's tiers agree with the count"},
 	{"owner_commits", "gh_commits_week", "repoactivity.go", "GitHub returned the owner's own series for that week"},
 	{"percent", "gh_achievement_progress", "achievement_progress.go", "the badge's tiers agree with the count"},
+	{"plan", "gh_org", "orgs.go", "the token belongs to the organization"},
+	{"private_gists", "gh_account", "account.go", "GET /user is the token's own account and serves the number"},
+	{"private_repos", "gh_account", "account.go", "GET /user is the token's own account and serves the number"},
+	{"private_repos", "gh_org", "orgs.go", "the token belongs to the organization"},
 	{"queued_seconds", "gh_workflow_job", "actions.go", "the job carries both the moment it was created and the moment it started"},
+	{"reason", "gh_rule_failure", "rulesuites.go", "GitHub gave the failed rule a reason, which every failure measured had"},
+	{"ref", "gh_rule_failure", "rulesuites.go", "the suite names its ref, which every suite measured did"},
 	{"referrer_url", "gh_traffic_referrer", "traffic.go", "the referrer looks like a host rather than a place"},
+	{"repositories", "gh_org_app", "orgs.go", "the token may list the installation's repositories, which an owner of the organization may"},
+	{"retention_days", "gh_org_policy", "orgs.go", "the organization answers its log and artifact retention, which an owner alone may read"},
 	{"retired", "gh_sponsors_tier", "account.go", "GitHub sent the tier's admin block"},
+	{"ruleset_name", "gh_rule_failure", "rulesuites.go", "the rule came from a ruleset, which has a name: classic branch protection has none"},
 	{"run_number", "gh_workflow_run", "actions.go", "the run has a number"},
 	{"seconds_open", "gh_issue", "pulls.go", "the issue is still open"},
 	{"seconds_to_close", "gh_issue", "pulls.go", "the issue has closed"},
 	{"seconds_to_first_human_review", "gh_pull_request", "pulls.go", "somebody other than the author reviewed the pull request, which is fourteen rows in the whole of the store this was read against"},
 	{"seconds_to_merge", "gh_pull_request", "pulls.go", "the pull request was merged, so a fresh install and anyone who pushes to main has none"},
 	{"seconds_to_push", "gh_fork", "community.go", "the fork has ever been pushed to"},
+	{"security_default", "gh_org_policy", "orgs.go", "the organization answers its default code security configuration, which an owner alone may read"},
+	{"served_by_github", "gh_pages", "repoinventory.go", "the site's host presented a certificate and GitHub names one for the site, which a site under github.io never has"},
+	{"served_days_left", "gh_pages", "repoinventory.go", "the site's host presented a certificate, which one that did not answer never does"},
+	{"served_error", "gh_pages", "repoinventory.go", "what the site's host serves is not valid for it, or the host did not answer"},
+	{"served_issuer", "gh_pages", "repoinventory.go", "the site's host presented a certificate, which one that did not answer never does"},
+	{"served_valid", "gh_pages", "repoinventory.go", "the site's host was asked, which a row written before 2.12.0 never was"},
+	{"sha_pinning_required", "gh_org_policy", "orgs.go", "the organization answers its Actions permissions with the SHA pinning setting, which an owner alone may read and GitHub added in 2025"},
 	{"stars", "gh_pinned_item", "account.go", "the pinned item is a repository"},
 	{"summary", "gh_dependabot_alert_item", "security.go", "the advisory has summary text"},
+	{"tier", "gh_sponsors_activity", "sponsors_activity.go", "the activity names a tier"},
 	{"tier", "gh_sponsorship", "account.go", "the sponsorship names a tier"},
 	{"title", "gh_pull_request", "pulls.go", "GitHub sent one"},
+	{"two_factor", "gh_account", "account.go", "GET /user is the token's own account and serves the setting"},
+	{"two_factor_required", "gh_org", "orgs.go", "the token is one of the organization's owners"},
+	{"url", "gh_achievement_progress", "achievement_progress.go", "the badge has a page"},
+	{"url", "gh_deployment", "deployments.go", "the repository has a deployments page to point at"},
+	{"url", "gh_notification", "events.go", "the notification's subject has a page"},
+	{"url", "gh_package_version", "profile.go", "the version is still listed, which one deleted since a pass wrote it tagged is not"},
+	{"url", "gh_policy_file", "policyfiles.go", "the policy file is present"},
+	{"url", "gh_repo_community", "repo.go", "GitHub answered the community profile"},
+	{"url", "gh_sponsors_activity", "sponsors_activity.go", "the other party is not private"},
+	{"url", "gh_sponsors_tier", "account.go", "the listing has a page"},
+	{"url", "gh_sponsorship", "account.go", "the sponsorship is not private"},
+	{"user_url", "gh_star", "stars.go", "the stargazer has a page"},
+	{"version_tags", "gh_package_version", "profile.go", "the version carries a tag a person can name, which every version written does but one whose tags all left it or that was deleted"},
+	{"workflow_permissions", "gh_org_policy", "orgs.go", "the organization answers its workflow token settings, which an owner alone may read"},
 	// The url entries are the ones a collector writes itself. Around fifty
 	// measurements carry one through `withURL` (urls.go), a helper whose
 	// callers are in other files, so the scan cannot say which measurement
@@ -96,14 +141,6 @@ var conditionalColumns = []conditionalColumn{
 	// link machinery rather than this list: cmd/check_dashboards holds every
 	// link column of a rendered dashboard to the rule that the column comes
 	// back and holds nothing but absolute urls and empty cells.
-	{"url", "gh_achievement_progress", "achievement_progress.go", "the badge has a page"},
-	{"url", "gh_deployment", "deployments.go", "the repository has a deployments page to point at"},
-	{"url", "gh_notification", "events.go", "the notification's subject has a page"},
-	{"url", "gh_policy_file", "policyfiles.go", "the policy file is present"},
-	{"url", "gh_repo_community", "repo.go", "GitHub answered the community profile"},
-	{"url", "gh_sponsors_tier", "account.go", "the listing has a page"},
-	{"url", "gh_sponsorship", "account.go", "the sponsorship is not private"},
-	{"user_url", "gh_star", "stars.go", "the stargazer has a page"},
 }
 
 // TestEveryColumnAnAccountMightNotHaveIsOnTheList: the list above is the whole
@@ -486,5 +523,76 @@ func directChildren(n ast.Node) []ast.Node {
 		out = append(out, x)
 		return false
 	})
+	return out
+}
+
+// TestNoTopMetricsReadsAFieldSomeDocumentsLack is the same class in
+// Elasticsearch, where it does not refuse the query but fails the frame. A
+// top_metrics appends nothing for a field the document it picks lacks, so the
+// metric column comes back shorter than the bucket columns and Grafana fails
+// the whole panel with "frame has different field lengths". Measured against
+// Grafana 13.2.1 and Elasticsearch 9.5.3: "Account keys" asked a top_metrics
+// for three fields no key carries all of, and "Achievement progress" for a
+// percent and a next threshold a badge whose page disagrees does not carry,
+// and both failed with one key or badge of each kind. A max inside each
+// series' newest document answers null there instead: see newestDoc.
+//
+// Every field a collector writes under a condition is checked, not only the
+// ones an SQL panel names, since the list above is kept to those.
+func TestNoTopMetricsReadsAFieldSomeDocumentsLack(t *testing.T) {
+	t.Parallel()
+	conditional := map[[2]string]string{}
+	for c := range conditionalWrites(t) {
+		conditional[[2]string{c.column, c.measurement}] = c.writtenIn
+	}
+	// A query that keeps only the documents that carry the field.
+	carried := map[[2]string]string{
+		{"commits", "gh_contribution_repo"}: "kind:commits",
+		// The Private side reads each from the newest document carrying it.
+		{"private_repos", "gh_account"}: "_exists_:private_repos",
+		{"private_gists", "gh_account"}: "_exists_:private_gists",
+		{"disk_usage_kb", "gh_account"}: "_exists_:disk_usage_kb",
+		{"two_factor", "gh_account"}:    "_exists_:two_factor",
+	}
+	for _, p := range renderedPanels(t, "elasticsearch") {
+		for _, raw := range targetList(p) {
+			target, _ := raw.(map[string]any)
+			query, _ := target["query"].(string)
+			for _, key := range topMetricsFields(target) {
+				file, lacking := conditional[key]
+				if !lacking {
+					continue
+				}
+				if filter := carried[key]; filter != "" && strings.Contains(query, filter) {
+					continue
+				}
+				t.Errorf("elasticsearch: %q reads %s of %s with a top_metrics, and "+
+					"internal/collect/%s writes it only under a condition, so a row whose "+
+					"newest document lacks it fails the whole panel: take a max inside a "+
+					"newestDoc bucket instead", p["title"], key[0], key[1], file)
+			}
+		}
+	}
+}
+
+var esIndexOf = regexp.MustCompile(`_index:ghchronicle-(gh_[a-z0-9_]+)`)
+
+// topMetricsFields is every field a target's top_metrics read, each with the
+// measurement its index holds.
+func topMetricsFields(target map[string]any) [][2]string {
+	query, _ := target["query"].(string)
+	m := esIndexOf.FindStringSubmatch(query)
+	if m == nil {
+		return nil
+	}
+	var out [][2]string
+	for _, metric := range asList(target["metrics"]) {
+		if agg(metric)["type"] != "top_metrics" {
+			continue
+		}
+		for _, field := range settingStrings(agg(metric), "metrics") {
+			out = append(out, [2]string{field, m[1]})
+		}
+	}
 	return out
 }

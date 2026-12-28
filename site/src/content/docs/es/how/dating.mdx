@@ -14,7 +14,9 @@ import Figure from "../../../../components/Figure.astro";
 recogió.**
 
 Esa es la única regla de la que se deriva todo lo demás. Una ejecución de
-workflow se sella cuando terminó. Una estrella se sella cuando se dio. Un día
+workflow se sella cuando terminó, y una que espera aprobación no ha terminado,
+ni siquiera corrido, así que solo se escribe cuando concluye. Una estrella se
+sella cuando se dio. Un día
 de tráfico se sella en la fecha de ese mismo día. Una pull request se sella
 cuando se cerró. Ninguno se sella en el instante en que el colector se enteró.
 
@@ -83,6 +85,21 @@ volver a recoger reescribe filas que ya había escrito.
   la misma razón.
 </Aside>
 
+La misma identidad tiene una segunda cara: dos elementos con todas las etiquetas
+iguales, fechados en el mismo segundo, son una fila, porque GitHub fecha al
+segundo. Hasta la 2.9.0 eso guardaba una de dos ejecuciones de workflow que
+terminaron en el mismo segundo, 106 de 1.000 ejecuciones de una semana de un
+repositorio con mucha actividad. Desde la 2.10.0 una ejecución y un job llevan su
+propio id al tiempo: cada uno se escribe en su segundo más 1 ms y su id módulo
+999.000 en microsegundos, el mismo instante en cada lectura, así que volver a
+recoger sigue convergiendo. Un almacén recibe ese instante cuando no guarda
+ninguna ejecución ni job en el segundo, lo que para un almacén escrito antes es
+cuando `-migrate -yes` los ha movido (ver [A la
+2.10.0](/ghchronicle/es/install/upgrading/#a-la-2100)). Los hilos de la bandeja,
+los análisis de code scanning, los artefactos y las suites de reglas que
+comparten segundo son en cambio una fila que los cuenta, que es lo que suman sus
+paneles.
+
 ## Lo que Prometheus no puede sostener por construcción
 
 Prometheus sella una muestra en el instante del scrape. No toma una marca de
@@ -115,13 +132,32 @@ que Prometheus o un backend OTLP con `raw: false` vean los datos.
 | Regla      | Qué hace                                                              | Se usa para                                                                                   |
 | ---------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `keepLast` | Gana el punto más reciente de cada conjunto de etiquetas              | Instantáneas: `gh_repo`, `gh_account`, `gh_release`                                           |
-| `sum`      | Se suman todos los puntos del lote                                    | Ventanas: las visitas de los catorce días                                                     |
+| `sum`      | Se suman todas las filas del lote                                     | Ventanas: las visitas de los catorce días                                                     |
 | `count`    | Los puntos pasan a ser un recuento más la media de cada campo numérico | Elementos fechados: las pull requests pasan a ser "cuántas se fusionaron" y "cuánto tardaron" |
 | `skip`     | No se sirve nada                                                      | Historia sin valor actual honesto                                                             |
 
 Una medida sin regla se salta en vez de adivinarse. Ese es el valor por defecto
 seguro, y es deliberado: sin él, un colector nuevo podría inundar en silencio un
 exportador con una serie por estrella.
+
+Un lote se reduce tal como lo guardan los almacenes. Dos puntos con la misma
+medida, las mismas etiquetas y la misma hora son una fila en InfluxDB,
+PostgreSQL, Graphite y Elasticsearch, así que aquí también son una fila: `sum`
+la suma una vez, `count` la cuenta y la promedia una vez, y `keepLast` se queda
+con la última de dos lecturas fechadas en el mismo instante. La fila toma del
+último punto un campo que traen los dos y conserva un campo que solo traía el
+anterior, como hacen InfluxDB, PostgreSQL y Graphite; Elasticsearch indexa el
+último punto como el documento entero, así que allí se pierde un campo que solo
+traía el anterior. Una etiqueta con valor vacío no es etiqueta, como en
+InfluxDB, PostgreSQL y Elasticsearch; Graphite la escribe como el nodo `none`,
+así que allí el punto que la lleva y el que no son dos rutas. Entre pasadas no
+hace falta nada más, porque el gauge de cada pasada sustituye al anterior y
+`total` recuerda cada elemento que ya ha contado.
+
+`sum` suma todos los números menos un precio. La factura repite el precio de un
+SKU en cada una de sus filas, una por repositorio y día, así que la reducción
+se queda con el más alto, que es el `MAX(price_per_unit)` que leen los
+dashboards SQL; sumado, daba el precio multiplicado por los días facturados.
 
 `count` promedia cada uno de sus números excepto los identificadores. Un campo
 que une una fila con otra, `run_id`, `workflow_id`, `pull_request`, `number`,
@@ -136,10 +172,15 @@ distintos vistos por serie. Eso es lo que permite que un dashboard de
 Prometheus responda "por día", mediante `increase()` sobre un contador
 monótono, ya que no tiene filas que contar.
 
-### Las once que no se sirven nunca
+Un commit leído mucho después de ocurrir por una pasada que no puede saber si es
+nuevo, que es un repositorio sin `commit_head` anotado, va a los almacenes que
+guardan filas y queda fuera de la reducción: contado, un mes de historial
+parecería el trabajo de una hora.
 
-Once de las medidas llevan `skip`, así que un exportador de Prometheus y un
-backend OTLP con `raw: false` no las ven nunca. Ocho son historia, dos son
+### Las doce que no se sirven nunca
+
+Doce de las medidas llevan `skip`, así que un exportador de Prometheus y un
+backend OTLP con `raw: false` no las ven nunca. Nueve son historia, dos son
 tamaño y una es texto:
 
 | Medida                     | Por qué                                                                                        |
@@ -150,8 +191,9 @@ tamaño y una es texto:
 | `gh_contribution_day`      | Historia. El calendario verde, una fila por día                                                |
 | `gh_contribution_day_repo` | Historia. El mismo calendario partido por repositorio, que acuñaría una serie por día          |
 | `gh_job_log`               | Texto, no un número. Su sitio es un almacén de logs                                            |
-| `gh_package_version`       | Historia. La fecha de publicación de cada tag; su recuento ya es un campo de `gh_package`        |
+| `gh_package_version`       | Historia. La fecha de publicación de cada versión con tag, con los tags que lleva ahora; su recuento es un campo de `gh_package`        |
 | `gh_release_asset`         | Tamaño. Una serie por cada fichero publicado alguna vez                                        |
+| `gh_release_published`     | Historia. La fecha de publicación de cada release; `gh_release` ya es una serie por release     |
 | `gh_star_day`              | Historia. Estrellas por día, corregidas hacia atrás cuando se quita una estrella dada en las últimas treinta semanas; el recuento es `gh_repo.stars` |
 | `gh_traffic_path`          | Historia. Las rutas por día                                                                    |
 | `gh_workflow_step`         | Historia. Los tiempos por paso                                                                 |
@@ -179,7 +221,14 @@ leían los ficheros.
 campo. El nombre del runner de Actions parece una buena etiqueta hasta que uno
 se fija en que un runner alojado se nombra de forma única en cada ejecución
 (`GitHub Actions 1000163135`), lo que crearía una serie por cada job ejecutado
-alguna vez. Es un campo.
+alguna vez. Es un campo. También lo es todo valor que se mueve después de la
+fecha de su fila: una etiqueta es parte de la identidad de la fila, así que una
+etiqueta que cambiara abriría una segunda fila en el mismo instante y dejaría
+la vieja al lado para siempre. Un comentario se acepta como respuesta días
+después de escribirse, así que desde la 2.6.1 eso es el campo `answers` de
+`gh_discussion_comment` y no una etiqueta `is_answer`. [La página de
+medidas](/ghchronicle/es/collectors/measurements/#cómo-leer-las-tablas) lista
+las demás, y qué guarda un almacén escrito antes de la 2.6.1.
 
 **Las filas semanales se anclan a la semana, no a hoy.** `gh_commits_week` se
 sella en el domingo con el que empieza cada semana. Una pasada del martes y otra

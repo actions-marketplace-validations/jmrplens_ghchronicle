@@ -25,7 +25,8 @@ carga y, si pediste servicio, una unidad, un agente o una tarea programada
 según el sistema.
 
 Las credenciales nunca van en la configuración. Van a un fichero al lado que
-solo puedes leer tú, y la configuración las nombra.
+solo puedes leer tú, y la configuración las nombra. El servicio que escribe, y
+la orden con la que acaba, le pasan ese fichero al binario.
 
 El instalador de arriba lo ofrece como último paso, así que en una máquina
 nueva los dos juntos son todo lo que hay que hacer.
@@ -75,7 +76,7 @@ mano o quiera saber a qué acaba de decir que sí.
     ```
 
     Un token clásico con `repo`, `read:packages`, `read:user`, `read:org`,
-    `security_events`, `read:public_key` y `read:gpg_key` ve todo lo que esto
+    `security_events`, `read:public_key`, `read:ssh_signing_key` y `read:gpg_key` ve todo lo que esto
     recoge. La
     [página del token](/ghchronicle/es/start/token/) explica qué permiso compra
     qué familia, y por qué el `GITHUB_TOKEN` automático de una Action no basta.
@@ -92,8 +93,9 @@ mano o quiera saber a qué acaba de decir que sí.
       stdout: true # cámbialo por influxdb cuando tengas dónde guardarlo
     ```
 
-    Cada `${VAR}` se lee del entorno al arrancar, así que el fichero no contiene
-    secretos y se puede versionar. Todo lo demás tiene un valor por omisión.
+    Un `${VAR}` en una credencial, una dirección o una ruta de fichero se lee
+    del entorno al arrancar, así que el fichero no contiene secretos y se puede
+    versionar. Todo lo demás tiene un valor por omisión.
 
     La versión documentada, la que comenta todas las opciones que hay, vive en
     el repositorio y no en la instalación, así que cógela de ahí cuando quieras
@@ -130,15 +132,15 @@ mano o quiera saber a qué acaba de decir que sí.
     ```
 
     Cada familia corre entonces con su propia cadencia: las ejecuciones de
-    workflows cada quince minutos, el calendario de contribuciones cada doce
-    horas.
+    workflows cada quince minutos, el calendario de contribuciones cada hora,
+    las claves SSH y GPG de la cuenta una vez al día.
 
 </Steps>
 
 ## Qué hace la primera pasada que las siguientes no hacen
 
-Tres cosas ocurren una sola vez, y son la razón de que la primera pasada sea la
-cara.
+Cuatro cosas ocurren una sola vez, y son la razón de que la primera pasada sea
+la cara.
 
 - Se lee el historial diario de estrellas de cada repositorio, vea lo que vea
   el token, hasta la primera semana del repositorio, y se recorre entera,
@@ -153,9 +155,20 @@ cara.
 - Un mes de ejecuciones de workflows, para que una instalación nueva no dibuje
   una historia de CI que empieza hace quince minutos. Después, el doble de la
   cadencia, y nunca menos de dos horas.
-- El calendario de contribuciones de cada año, si `every.history` está puesto,
-  hasta el día en que se creó la cuenta. Después, solo el año en curso,
-  reescrito a su cadencia.
+- Las pull requests en coautoría de toda la vida de la cuenta, que
+  `achievements` recorre para el recuento de Pair Extraordinaire: 35 consultas
+  y 23,7 MB sobre 2.315 pull requests fusionadas, medido el 2026-09-27.
+  Después, una pasada recorre los días desde entonces, una página, y el
+  historial entero otra vez una vez por semana.
+- El calendario de contribuciones de cada año, si `every.families.history`
+  está puesto, hasta el día en que se creó la cuenta. Después, solo el año en
+  curso, reescrito a su cadencia.
+
+Tampoco hay nada en caché todavía, así que cada respuesta de la primera pasada
+se paga entera, donde una posterior pregunta con el ETag con que llegó la
+última respuesta y casi siempre recibe un 304 gratis; ver [la caché que hay
+junto al fichero de
+estado](/ghchronicle/es/configuration/#la-caché-que-hay-a-su-lado).
 
 Espera unos pocos miles de puntos de una primera pasada sobre veinte
 repositorios, y unos pocos cientos de cada una de las siguientes.
@@ -171,10 +184,30 @@ dónde llega y lo que cuesta.
 
 <Aside type="caution" title="Conserva el fichero de estado">
   `state_file` es lo que recuerda por dónde iba cada familia, y
-  [dentro viven siete cosas](/ghchronicle/es/configuration/#state_file). Bórralo
-  y la siguiente pasada lo recoge todo otra vez, lo que cuesta cuota y nada más
-  en seis de las siete; la séptima es el commit desde el que arranca cada diff de
-  dependencias, y los cambios del hueco no se vuelven a recoger.
+  [dentro viven veintidós cosas](/ghchronicle/es/configuration/#state_file).
+  Bórralo y la siguiente pasada lo recoge todo otra vez, lo que cuesta cuota y
+  nada más en ocho de las veintidós. Las otras catorce son el commit desde el que
+  arranca
+  cada diff de dependencias, cuyos cambios del hueco no se vuelven a recoger; los
+  repositorios que solo nombró un hilo de la bandeja que ya no está; qué commits
+  se escribieron, cuyo último mes se escribe entonces otra vez; las alertas de
+  Dependabot leídas abiertas por última vez, de modo que una que GitHub retire
+  en el hueco sigue abierta; el id de cada repositorio y los renombrados
+  encontrados, de modo que un repositorio renombrado en el hueco se lee como uno
+  nuevo y una entrada de `exclude` que nombra su nombre antiguo deja de
+  excluirlo; las ejecuciones que esperan aprobación, de modo que una aprobada o
+  cerrada en el hueco no recibe fila; los forks listados la última vez, de modo
+  que uno borrado en el hueco nunca se escribe como desaparecido; las versiones
+  de contenedor escritas con un tag, de modo que una de la que se van todos sus
+  tags en el hueco los conserva en su fila; las respuestas aceptadas en
+  discusiones listadas por última vez, de modo que una cuya aceptación se retira
+  en el hueco sigue siendo respuesta una vez más antigua que los cien
+  comentarios más recientes; el id de cada login configurado, el de cada otra
+  cuenta que nombraron las filas y los renombrados de la propia cuenta, sin los
+  que un login que GitHub dio a otra cuenta no se detecta, un renombrado no se
+  avisa y las filas que tienen los dos logins se quedan; y lo que el
+  fichero registra de cada almacén, entre ello una relectura que una migración
+  aún debe, que entonces nada vuelve a leer.
 </Aside>
 
 ## Por dónde seguir

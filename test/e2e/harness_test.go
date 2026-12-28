@@ -37,9 +37,28 @@ import (
 // them, joblogs and history included.
 func writeSinkConfig(t *testing.T, dir, base, sinks string) string {
 	t.Helper()
+	return writeSinkConfigAt(t, dir, base, sinks, nil)
+}
+
+// writeSinkConfigAt is writeSinkConfig with the families in cadences at a
+// cadence of their own, for a test about what a sink derives from one. A
+// fresh state file still makes the first sweep collect every family.
+func writeSinkConfigAt(t *testing.T, dir, base, sinks string, cadences map[string]string) string {
+	t.Helper()
+	return writeSinkConfigWith(t, dir, base, sinks, cadences, "")
+}
+
+// writeSinkConfigWith is writeSinkConfigAt with top-level settings of the
+// caller's appended, already formatted as YAML.
+func writeSinkConfigWith(t *testing.T, dir, base, sinks string, cadences map[string]string, extra string) string {
+	t.Helper()
 	var every strings.Builder
 	for _, f := range families {
-		fmt.Fprintf(&every, "    %s: 1m\n", f)
+		d, ok := cadences[f]
+		if !ok {
+			d = "1m"
+		}
+		fmt.Fprintf(&every, "    %s: %s\n", f, d)
 	}
 	cfg := fmt.Sprintf(`github:
   token: e2e-token
@@ -47,6 +66,7 @@ func writeSinkConfig(t *testing.T, dir, base, sinks string) string {
   timeout: 20s
 targets:
   user: %s
+  orgs: [octo-org]
 sinks:
 %s
 every:
@@ -55,7 +75,7 @@ every:
 state_file: %s
 log:
   level: debug
-`, base, login, sinks, every.String(), filepath.Join(dir, "state.json"))
+%s`, base, login, sinks, every.String(), filepath.Join(dir, "state.json"), extra)
 	return writeConfigFile(t, dir, cfg)
 }
 
@@ -72,6 +92,16 @@ func sweepOnce(t *testing.T, cfg string) string {
 		t.Errorf("a sink failed to write:\n%s", out)
 	}
 	return string(out)
+}
+
+// buildArgs ends a `go build` command line with the collector's package,
+// after -ldflags when there are any: go build reads an argument after the
+// package as another package.
+func buildArgs(prefix, ldflags []string) []string {
+	if len(ldflags) > 0 {
+		prefix = append(prefix, "-ldflags", strings.Join(ldflags, " "))
+	}
+	return append(prefix, "github.com/jmrplens/ghchronicle/v2/cmd/ghchronicle")
 }
 
 // collectorEnviron is the environment every run against the fake GitHub gets.
@@ -261,6 +291,14 @@ func newCapture(t *testing.T, reply func(body []byte) (int, string)) *capture {
 	t.Helper()
 	c := &capture{}
 	c.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// What InfluxDB 2 answers the POSTs a start sends InfluxDB 3 for the
+		// tables it would create there (sink.Influx.Declare), which ask
+		// nothing more of it after this answer: a capture is a receiver of
+		// writes, and its record is what was written.
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v3/") {
+			http.Error(w, `{"code":"not found","message":"path not found"}`, http.StatusNotFound)
+			return
+		}
 		body := readAll(r)
 		status, payload := http.StatusNoContent, ""
 		if reply != nil {
@@ -312,10 +350,35 @@ func (c *capture) Accepted() []capturedRequest {
 // Count is how many requests have arrived, for a waitFor condition.
 func (c *capture) Count() int { return len(c.Requests()) }
 
-// Body is every accepted body joined, for the parsers.
+// Writes returns the accepted requests that are not reads. A run asks a
+// store it can query what shape its measurements are in before the first
+// sweep, with GET, and what the parsers read is what the sinks wrote.
+func (c *capture) Writes() []capturedRequest {
+	out := []capturedRequest{}
+	for _, r := range c.Accepted() {
+		if r.Method != http.MethodGet {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// Reads returns the requests that are, which a test holds to asking and
+// never changing anything.
+func (c *capture) Reads() []capturedRequest {
+	out := []capturedRequest{}
+	for _, r := range c.Requests() {
+		if r.Method == http.MethodGet {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// Body is every accepted write's body joined, for the parsers.
 func (c *capture) Body() string {
 	var b strings.Builder
-	for _, r := range c.Accepted() {
+	for _, r := range c.Writes() {
 		b.Write(r.Body)
 		b.WriteString("\n")
 	}

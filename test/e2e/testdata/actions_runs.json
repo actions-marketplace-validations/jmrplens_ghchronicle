@@ -1,6 +1,20 @@
 {
-  "total_count": 3,
+  "total_count": 7,
   "workflow_runs": [
+    {
+      "id": 1000163136,
+      "run_number": 136,
+      "name": "CI",
+      "event": "push",
+      "status": "completed",
+      "conclusion": "success",
+      "head_branch": "main",
+      "head_sha": "b1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "run_attempt": 1,
+      "created_at": "@DAYS_AGO_4@T10:00:05Z",
+      "run_started_at": "@DAYS_AGO_4@T10:00:35Z",
+      "updated_at": "@DAYS_AGO_4@T10:04:10Z"
+    },
     {
       "id": 1000163135,
       "run_number": 135,
@@ -42,6 +56,49 @@
       "created_at": "@DAYS_AGO_4@T11:00:00Z",
       "run_started_at": "@DAYS_AGO_4@T11:00:20Z",
       "updated_at": "@DAYS_AGO_4@T11:00:20Z"
+    },
+    {
+      "id": 1000163137,
+      "run_number": 137,
+      "name": "CI",
+      "event": "pull_request",
+      "status": "completed",
+      "conclusion": "failure",
+      "head_branch": "patch-2",
+      "head_sha": "e5f60718293a4b5c6d7e8f9012345678901a2b3c",
+      "head_repository": {"full_name": "someone/hello-world"},
+      "run_attempt": 1,
+      "created_at": "@DAYS_AGO_33@T08:00:00Z",
+      "run_started_at": "@DAYS_AGO_33@T08:00:00Z",
+      "updated_at": "@DAYS_AGO_3@T08:00:08Z"
+    },
+    {
+      "id": 1000163138,
+      "run_number": 138,
+      "name": "Labeler",
+      "event": "pull_request_target",
+      "status": "completed",
+      "conclusion": "startup_failure",
+      "head_branch": "feature/y",
+      "head_sha": "d4e5f60718293a4b5c6d7e8f9012345678901a2b",
+      "run_attempt": 1,
+      "created_at": "@DAYS_AGO_6@T09:00:00Z",
+      "run_started_at": "@DAYS_AGO_6@T09:00:00Z",
+      "updated_at": "@DAYS_AGO_6@T09:00:02Z"
+    },
+    {
+      "id": 1000163139,
+      "run_number": 139,
+      "name": "CI",
+      "event": "push",
+      "status": "completed",
+      "conclusion": "timed_out",
+      "head_branch": "main",
+      "head_sha": "f60718293a4b5c6d7e8f9012345678901a2b3c4d",
+      "run_attempt": 1,
+      "created_at": "@DAYS_AGO_6@T11:59:40Z",
+      "run_started_at": "@DAYS_AGO_6@T12:00:20Z",
+      "updated_at": "@DAYS_AGO_6@T12:30:20Z"
     }
   ]
 }

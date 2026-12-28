@@ -101,7 +101,7 @@ func TestWorkflowRunFieldsLeaveOutWhatWouldSayNothing(t *testing.T) {
 		Name: "CI", DisplayTitle: "CI", RunAttempt: 1,
 		CreatedAt: testNow.Add(-10 * time.Minute), UpdatedAt: testNow,
 	}
-	fields := workflowRunFields(&plain, activityBase)
+	fields := runFields(t, &plain)
 	if _, ok := fields["title"]; ok {
 		t.Errorf("a title equal to the workflow name was written: %v", fields["title"])
 	}
@@ -120,7 +120,7 @@ func TestWorkflowRunFieldsLeaveOutWhatWouldSayNothing(t *testing.T) {
 		Name: "CI", DisplayTitle: "Bump docker/build-push-action", RunNumber: 1, RunAttempt: 1,
 		RunStartedAt: testNow.Add(-8 * time.Minute), UpdatedAt: testNow,
 	}
-	fields = workflowRunFields(&titled, activityBase)
+	fields = runFields(t, &titled)
 	if fields["title"] != "Bump docker/build-push-action" || fields["run_number"] != 1 {
 		t.Errorf("title/run_number = %v/%v", fields["title"], fields["run_number"])
 	}
@@ -132,6 +132,17 @@ func TestWorkflowRunFieldsLeaveOutWhatWouldSayNothing(t *testing.T) {
 	}
 }
 
+// runFields is a run's fields with the duration ended measures, for a run that
+// lasted less than a run can and so asks nothing.
+func runFields(t *testing.T, r *runRow) map[string]any {
+	t.Helper()
+	_, lasted, known, err := Actions{}.ended(ctx(t), nil, testRepo, r, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return workflowRunFields(r, activityBase, lasted, known)
+}
+
 // TestCachePointsWriteTheTotalAndAgeEveryEntry reads both cache listings and
 // holds each entry to its age in whole days, the number that says which key
 // GitHub evicts first.
@@ -140,7 +151,7 @@ func TestCachePointsWriteTheTotalAndAgeEveryEntry(t *testing.T) {
 	f := newFixtureServer(t)
 	f.file("/repos/octocat/hello-world/actions/cache/usage", "actions_cache.json")
 	f.file("/repos/octocat/hello-world/actions/caches", "actions_caches.json")
-	points, err := cachePoints(ctx(t), f.Client, testRepo, activityBase, testNow)
+	points, err := cachePoints(ctx(t), f.Client, testRepo, activityBase, testNow, Walk{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +178,7 @@ func TestCachePointsSkipAMissingListingButReportABrokenOne(t *testing.T) {
 		t.Parallel()
 		f := newFixtureServer(t)
 		f.status("/repos/octocat/hello-world/actions/caches", http.StatusInternalServerError, "boom")
-		points, err := cachePoints(ctx(t), f.Client, testRepo, activityBase, testNow)
+		points, err := cachePoints(ctx(t), f.Client, testRepo, activityBase, testNow, Walk{})
 		if err == nil {
 			t.Fatalf("a broken cache listing was not reported, got %d points", len(points))
 		}
@@ -177,14 +188,14 @@ func TestCachePointsSkipAMissingListingButReportABrokenOne(t *testing.T) {
 		f := newFixtureServer(t)
 		f.status("/repos/octocat/hello-world/actions/cache/usage", http.StatusInternalServerError, "boom")
 		f.file("/repos/octocat/hello-world/actions/caches", "actions_caches.json")
-		if _, err := cachePoints(ctx(t), f.Client, testRepo, activityBase, testNow); err == nil {
+		if _, err := cachePoints(ctx(t), f.Client, testRepo, activityBase, testNow, Walk{}); err == nil {
 			t.Fatal("a broken cache usage was not reported")
 		}
 	})
 	t.Run("both missing", func(t *testing.T) {
 		t.Parallel()
 		f := newFixtureServer(t)
-		points, err := cachePoints(ctx(t), f.Client, testRepo, activityBase, testNow)
+		points, err := cachePoints(ctx(t), f.Client, testRepo, activityBase, testNow, Walk{})
 		if err != nil || len(points) != 0 {
 			t.Fatalf("a repository without caches gave %d points and %v", len(points), err)
 		}
@@ -740,8 +751,8 @@ func TestCommitsStopAtAPageAlreadyPastTheWalkBound(t *testing.T) {
 		t.Errorf("made %d queries, want 1: the first page is already older than the bound", n)
 	}
 	commit := only(t, points, "gh_commit")[0]
-	if commit.Tags["author"] != "Octo Cat" {
-		t.Errorf("author = %q, want the name when there is no login", commit.Tags["author"])
+	if commit.Fields["commit_author"] != "Octo Cat" {
+		t.Errorf("commit_author = %v, want the name when there is no login", commit.Fields["commit_author"])
 	}
 	if fieldInt(t, commit, "checks_failed") != 0 {
 		t.Errorf("a passing rollup has checks_failed %v", commit.Fields["checks_failed"])
@@ -909,8 +920,11 @@ func TestNotificationsReadExactlyThePagesAsked(t *testing.T) {
 			if got := len(f.calls("/notifications")); got != tc.wantCalls {
 				t.Errorf("made %d requests, want %d", got, tc.wantCalls)
 			}
-			if len(points) != 50*tc.wantCalls {
-				t.Errorf("got %d notifications, want %d", len(points), 50*tc.wantCalls)
+			// Every page full, so the walk was cut and its oldest second is
+			// left to a deeper read (withoutEdge): one thread of each page,
+			// since every page is the same.
+			if len(points) != 49*tc.wantCalls {
+				t.Errorf("got %d notifications, want %d", len(points), 49*tc.wantCalls)
 			}
 		})
 	}

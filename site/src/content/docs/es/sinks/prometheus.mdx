@@ -52,12 +52,23 @@ Antes de servir, `Summarize` reduce cada medida según una regla.
 | Regla      | Qué sobrevive                                                       |
 | ---------- | ------------------------------------------------------------------- |
 | `keepLast` | El valor más reciente de cada conjunto de etiquetas. Instantáneas   |
-| `sum`      | El lote sumado. Ventanas, como las visitas de los catorce días      |
+| `sum`      | Las filas sumadas. Ventanas, como las visitas de los catorce días   |
 | `count`    | Un recuento más la media de cada campo numérico. Elementos fechados |
 | `skip`     | Nada                                                                |
 
 Una medida sin regla se salta, así que un colector nuevo no puede inundar en
 silencio el exportador con una serie por estrella.
+
+El lote se lee tal como lo guardan los almacenes. Un punto con la misma medida,
+las mismas etiquetas y la misma hora que otro anterior es la misma fila, así
+que se suma, se cuenta y se promedia una vez, igual que los almacenes de
+historia lo guardan una vez;
+[la fecha del punto](/ghchronicle/es/how/dating/#el-reductor-y-qué-hace-con-cada-medida)
+dice qué campos suyos conserva cada almacén. Un precio es el único número que un `sum` no suma: la
+factura repite el precio de un SKU en cada fila, una por repositorio y día, así
+que `github_billing_usage_price_per_unit` es el más alto de ellos, el
+`MAX(price_per_unit)` de los dashboards SQL, y no el precio multiplicado por
+los días facturados.
 
 Cada media es sobre los elementos que traían el campo, no sobre el recuento. Un
 colector omite un campo cuando no tiene un valor honesto para él: un job sin
@@ -82,10 +93,10 @@ y los ficheros de release una por cada fichero publicado alguna vez. Medido,
 juntas eran **cuatro quintas partes de toda la salida del exportador**. Ambas
 se dibujan bien en el dashboard de InfluxDB.
 
-Otras nueve se saltan por un motivo distinto del tamaño, ocho por ser historia
-y una por ser texto, así que once medidas en total no llegan nunca al
+Otras diez se saltan por un motivo distinto del tamaño, nueve por ser historia
+y una por ser texto, así que doce medidas en total no llegan nunca al
 exportador. La lista, con el motivo de cada una, está
-en [la fecha del punto](/ghchronicle/es/how/dating/#las-once-que-no-se-sirven-nunca).
+en [la fecha del punto](/ghchronicle/es/how/dating/#las-doce-que-no-se-sirven-nunca).
 
 El exportador solo tiene lo que recogió la última pasada, y para las
 ejecuciones de workflows eso son las treinta más nuevas por repositorio entre
@@ -138,6 +149,12 @@ familia le toque su cadencia, los paneles que la leen no tienen nada, y en una
 familia de doce horas eso es medio día de ceros. Los almacenes no se ven
 afectados en ningún caso, porque conservan lo que se recogió antes del reinicio.
 
+La pasada de cebado anota como hechas solo las familias a las que les tocaba, y
+las demás vuelven a correr cuando lo habrían hecho sin el reinicio. Anotadas todas a la
+vez, las familias de seis horas o más tocarían juntas un día después y
+[se turnarían](/ghchronicle/es/configuration/cadences/#las-familias-lentas-se-turnan),
+y la última pasaría del día tras el cual el exportador descarta una serie.
+
 Una serie que lleva **24 horas** sin reescribirse se descarta, para que un
 repositorio que sale de la pasada deje de informarse como si siguiera ahí. El
 horizonte no se configura.
@@ -159,9 +176,22 @@ El ejemplo escucha en `127.0.0.1`, que dentro de un contenedor es el loopback
 del propio contenedor e inalcanzable desde la máquina anfitriona. Ahí usa
 `0.0.0.0:9605` y deja que la publicación del puerto decida quién llega.
 
+## Nada que migrar
+
+El exportador guarda en memoria los valores de hoy, y un reinicio con la versión
+nueva los sirve con su forma, así que
+[`-migrate`](/ghchronicle/es/install/upgrading/#migraciones) no tiene nada que
+hacer aquí. El servidor de Prometheus conserva las series antiguas hasta su
+retención, y terminan donde empiezan las nuevas, así que ninguna consulta
+cuenta un elemento dos veces. Un campo que una versión hizo de una etiqueta se publica con la etiqueta que
+tenía: desde la 2.12.0, el `commit_author` de un commit como `author`, el
+`milestone_state` de un milestone como `state`, el `reviewer_login` de una
+revisión como `reviewer` y el `actor_login` de una rule suite como `actor`, así
+que ninguna serie cambia con la actualización.
+
 ## Por dónde seguir
 
-- [Elegir almacén](/ghchronicle/es/sinks/) compara Prometheus con los otros nueve, y
+- [Elegir almacén](/ghchronicle/es/sinks/) compara Prometheus con los demás, y
   lleva el registro de escrituras que todos comparten.
 - [Los dashboards](/ghchronicle/es/dashboards/) dice cuál de los cinco se dibuja
   contra cada almacén, y en qué se convierte un panel que un almacén no puede

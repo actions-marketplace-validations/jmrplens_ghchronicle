@@ -15,9 +15,9 @@ import (
 // one is a subset with a reason, so it has to be written down, and the tests
 // beside it fail when a new family is neither collected nor excused here.
 var NotCollected = map[string]string{
-	"deps": "there is no SBOM fixture to answer the dependency graph with, and no " +
-		"commits/HEAD route either, which is what gh_dependency_change writes its zero " +
-		"row against: a head the fake cannot answer is a range that never opens",
+	"deps": "the containerized dashboards suite holds its three panels to a store whose tables " +
+		"were never created, which is a default configuration's, since the family is off until it is " +
+		"asked for by name; TestTheDependencyPhotographIsAReport collects it on its own",
 }
 
 // Families is every family the suites switch on, so a config can put each one
@@ -51,6 +51,7 @@ var Measurements = map[string]string{
 	"achievements": "gh_achievement",
 	"actions":      "gh_workflow_run",
 	"activity":     "gh_repo_activity",
+	"advisories":   "gh_repo_advisory",
 	"analyses":     "gh_code_scanning_analysis",
 	"artifacts":    "gh_artifact_total",
 	"billing":      "gh_billing_usage",
@@ -67,12 +68,14 @@ var Measurements = map[string]string{
 	"joblogs":      "gh_job_log",
 	"keys":         "gh_key",
 	"notifs":       "gh_notification",
+	"orgs":         "gh_org",
 	"outbound":     "gh_external_contribution",
 	"planning":     "gh_milestone",
 	"policyfiles":  "gh_policy_file",
 	"profile":      "gh_package",
 	"ratelimit":    "gh_rate_limit",
 	"repo":         "gh_repo",
+	"reported":     "gh_advisory_reported",
 	"rulesets":     "gh_ruleset_version",
 	"security":     "gh_security_feature",
 	"settings":     "gh_webhook",
@@ -91,12 +94,14 @@ var Measurements = map[string]string{
 // among "families this account has nothing in, which is the ordinary case for
 // most accounts". Adding a fixture for either would create the table and make
 // those two entries describe nothing, which that test fails on, so the two
-// halves have to move together.
+// halves have to move together. EveryMeasurement answers both, for the one
+// reader that needs every measurement, internal/migrate's identity.json, and
+// for no suite that writes a store.
 var Unanswered = map[string]string{
 	"issueevents": "the timeline query is answered by the pull request fixture, which carries no " +
 		"typed timeline items, and no fixture answers /repos/{repo}/issues/{n}/events, so the family runs and " +
 		"collects nothing, which is what an account with no transitions looks like",
-	"keys": "no fixture answers /user/keys or /user/gpg_keys, so the family runs and " +
+	"keys": "no fixture answers /user/keys, /user/ssh_signing_keys or /user/gpg_keys, so the family runs and " +
 		"collects nothing, which is what an account with no SSH or GPG key looks like",
 }
 

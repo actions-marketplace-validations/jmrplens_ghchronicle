@@ -82,13 +82,23 @@ casi nada: un socket TCP saliente y un directorio escribible.
 dueño correcto al arrancar, así que el fichero de estado tiene dónde vivir sin
 un `mkdir` manual y un `chown` que alguien olvidará tras una reinstalación.
 
-Ahí viven dos ficheros, no uno. Junto a `state.json` la pasada guarda su
+Ahí viven cinco ficheros, no uno. Junto a `state.json` la pasada guarda su
 registro de escrituras, `state-written.bin` por omisión, que es lo que evita
-volver a escribir un punto que no ha cambiado; `ReadWritePaths` cubre el
-directorio, así que los dos están ya permitidos. Si pones alguno en otro sitio,
-esa ruta hay que añadirla aquí, y perder el registro cuesta una pasada de
-reescritura:
-[solo se escribe lo que ha cambiado](/ghchronicle/es/sinks/#solo-se-escribe-lo-que-ha-cambiado).
+volver a escribir un punto que no ha cambiado, y su caché, `state-cache.bin`,
+que es lo que permite a un reinicio preguntar a GitHub solo por lo que cambió;
+y el servicio mantiene `state-lock` mientras corre, que es como `-migrate -yes`
+sabe que no debe cambiar los almacenes por debajo de él, y
+`state-written.bin.lock`, que es como un `-once` o un relleno sabe que el
+registro es del servicio, o de otro. Un relleno, o la
+relectura de una [migración](/ghchronicle/es/install/upgrading/#migraciones),
+que se detiene a medias deja también ahí su punto de control. `ReadWritePaths`
+cubre el directorio, así que todos están ya permitidos. Si
+pones el fichero de estado o el registro en otro sitio, esa ruta hay que
+añadirla aquí, y la caché sigue al fichero de estado vaya donde vaya. Perder el
+registro cuesta una pasada de reescritura:
+[solo se escribe lo que ha cambiado](/ghchronicle/es/sinks/#solo-se-escribe-lo-que-ha-cambiado);
+perder la caché, una pasada a precio completo:
+[la caché que hay a su lado](/ghchronicle/es/configuration/#la-caché-que-hay-a-su-lado).
 
 ## Instalarla
 
@@ -111,6 +121,9 @@ reescritura:
     - /var/lib/ghchronicle/
       - state.json lo crea el servicio
       - state-written.bin el registro de escrituras, al lado
+      - state-cache.bin la caché, también al lado
+      - state-lock lo mantiene el servicio mientras corre
+      - state-written.bin.lock lo mantiene quien guarda el registro
 
     </FileTree>
 
@@ -137,6 +150,13 @@ reescritura:
     sudo systemctl status ghchronicle
     ```
 
+    La primera pasada corre todas las familias, porque aún no ha corrido
+    ninguna, salvo que el servicio arranca como mucho una familia de seis horas
+    o más por pasada: `traffic`, `stats`, `forks` y el resto de las once llegan
+    al almacén a lo largo de las dos primeras horas y media, y solo esta vez.
+    Ver [las familias lentas se
+    turnan](/ghchronicle/es/configuration/cadences/#las-familias-lentas-se-turnan).
+
 </Steps>
 
 ## Qué vigilar
@@ -144,11 +164,15 @@ reescritura:
 El log dice qué se escribió y dónde.
 
 ```text
-level=INFO msg=written sink=influxdb family=traffic points=629
-level=INFO msg="rate budget" bucket=core remaining=4354 limit=5000
+level=INFO msg=written sink=influxdb family=repo points=934 unchanged=1955
+level=INFO msg="rate budget" bucket=core remaining=4477 limit=5000
 ```
 
-Dos avisos merecen una alerta:
+[Qué dice el log un día
+bueno](/ghchronicle/es/configuration/logging/#qué-dice-el-log-un-día-bueno)
+tiene todas las líneas de rutina.
+
+Tres avisos merecen una alerta:
 
 - **`rate limit reserve reached`** significa que se saltó una familia para
   proteger el presupuesto. Una vez está bien; en cada pasada significa que las
@@ -156,6 +180,10 @@ Dos avisos merecen una alerta:
 - **`family failed everywhere, not marking it as run`** significa que todos los
   repositorios fallaron en una familia, así que se reintentará en vez de darla
   por hecha.
+- **`migration pending`**, en cada arranque tras una actualización, significa
+  que un almacén aún guarda filas con una forma que esta versión ya no escribe,
+  y que el arranque las dejó: mira [tras una
+  actualización](#tras-una-actualización).
 
 ```sh
 journalctl -u ghchronicle -f
@@ -168,6 +196,46 @@ journalctl -u ghchronicle -p warning --since today
   quitó en silencio una restricción.
 </Aside>
 
+## Tras una actualización
+
+Sustituye el binario y reinicia el servicio. Con el valor por omisión,
+[`migrate: auto`](/ghchronicle/es/configuration/#migrate), el arranque comprueba
+cada almacén frente a los cambios que trae la nueva versión y, antes de su
+primera pasada, aplica por su cuenta cada uno que no pierde nada, y lo dice en
+`WARN`. Un cambio que deja es un `WARN` en cada arranque, con el almacén, el
+motivo y las dos órdenes: [lo que hace un
+arranque](/ghchronicle/es/install/upgrading/#lo-que-hace-un-arranque).
+
+Ejecútalas con el propio usuario del servicio y con su fichero de entorno, con
+el servicio parado, porque `-migrate -yes` se niega a correr a su lado:
+
+```sh
+sudo systemctl stop ghchronicle
+sudo systemd-run --uid=ghchronicle --gid=ghchronicle --pipe --wait --collect \
+  --property=EnvironmentFile=/etc/ghchronicle/ghchronicle.env \
+  /usr/local/bin/ghchronicle -config /etc/ghchronicle/config.yaml -migrate
+sudo systemd-run --uid=ghchronicle --gid=ghchronicle --pipe --wait --collect \
+  --property=EnvironmentFile=/etc/ghchronicle/ghchronicle.env \
+  /usr/local/bin/ghchronicle -config /etc/ghchronicle/config.yaml -migrate -yes
+sudo systemctl start ghchronicle
+```
+
+La primera imprime el plan y no cambia nada; la segunda lo aplica y vuelve a
+leer lo que despejó. `systemd-run` lee el fichero de entorno como root, igual que
+la unidad, así que puede seguir en modo 600, y ejecuta el binario como
+`ghchronicle`: medido en systemd 257, una orden lanzada así vio el token de un
+fichero que solo root podía leer y corrió como el usuario indicado. Si la lanza
+root, `-migrate -yes` guarda como de root, en modo 600, los ficheros que
+reescribe junto al de estado, `state.json` entre ellos, y el servicio, que corre
+como `ghchronicle`, se detiene entonces al arrancar y nombra el fichero en vez
+de empezar con uno nuevo, que olvidaría una relectura aún debida: devuélveselo
+con `chown ghchronicle:ghchronicle`.
+
+Con `-once` lanzado desde cron en vez de un servicio, comenta la línea mientras
+duran las dos órdenes: un `-once` solo tiene el bloqueo del registro de
+escrituras mientras hace su pasada, que `-migrate -yes` no toma, así que nada le
+impide correr a la vez que `-migrate -yes`.
+
 ## cron en vez de un servicio
 
 `-once` ejecuta una sola pasada y termina, que es todo lo que necesita un
@@ -177,8 +245,39 @@ planificador.
 0 * * * * /usr/local/bin/ghchronicle -config /etc/ghchronicle/config.yaml -once
 ```
 
-Deja el fichero de estado en una ruta persistente también en este modo. Es lo
-que evita que el recorrido de estrellas y el relleno año por año del calendario
-de contribuciones vuelvan a ocurrir en cada ejecución. Ten en cuenta que un cron
-horario da a cada familia una cadencia horaria como mucho, así que el ritmo de
-quince minutos de `actions` se pierde.
+Deja el fichero de estado en una ruta persistente también en este modo. Sin él
+cada ejecución recoge todas las familias, diga lo que diga su cadencia, y
+vuelve a recorrer la lista de estrellas, el historial entero de estrellas y las
+pull requests en coautoría; el fichero de caché que hay a su lado es lo que
+deja a una ejecución preguntar a GitHub solo por lo que cambió. Ten en cuenta
+que un cron horario da a cada familia una cadencia horaria como mucho, así que
+las cinco que corren cada quince minutos, `actions`, `events`, `notifs`,
+`activity` y `ratelimit`, corren cuatro veces menos: el tiempo en cola de una
+ejecución de workflow se lee cuando ya ha terminado, y un hilo de
+notificaciones que se movió dos veces dentro de la hora muestra solo su segundo
+movimiento.
+
+Un `-once` guarda [el registro de
+escrituras](/ghchronicle/es/sinks/#solo-se-escribe-lo-que-ha-cambiado) igual que
+el servicio, desde 2.11.0: carga `state-written.bin` al empezar y lo guarda al
+terminar, así que cada ejecución manda a un almacén solo lo que cambió desde la
+anterior. Hasta 2.10.0 no guardaba ninguno y mandaba cada fila que ofrecía, en
+cada ejecución, y en InfluxDB 3 Core, que nunca compacta, cada una de esas
+reescrituras es un fichero: medido en 3.12.3, un `-once` cada hora añadía unos
+366 ficheros Parquet por ejecución solo al calendario de contribuciones, más de
+40.000 en unos cuatro días y medio, frente a [un límite de ficheros por
+consulta](/ghchronicle/es/sinks/influxdb/#reescribir-sale-gratis-en-filas-y-no-en-ficheros)
+de 432. Dos ejecuciones que coinciden, una que sigue en su pasada cuando cron
+lanza la siguiente, se turnan: la segunda dice que espera a la primera, y luego
+empieza con las marcas, la caché y el registro que dejó la primera, así que solo
+corre lo que sigue pendiente. Espera tanto como la cadencia más corta que corre
+la configuración, quince minutos con las de serie, y luego termina sin hacer la
+pasada y sale con 0, diciendo quién tiene el registro, así que una ejecución
+colgada no deja que se le amontonen detrás los siguientes arranques. Mientras
+corre un relleno sobre los mismos ficheros un `-once` termina en el acto de la
+misma manera, y el primer arranque tras el relleno corre lo que toque. Un
+`-once` lanzado a mano junto al servicio sobre los mismos ficheros no espera a
+nadie: el registro es del servicio, así que no
+guarda ninguno y escribe cada fila que ofrece. Y un almacén vaciado entre dos
+ejecuciones solo recibe lo que cambie después, como con el servicio, hasta que
+se borra `state-written.bin` o se hace una ejecución con `dedupe_file: off`.

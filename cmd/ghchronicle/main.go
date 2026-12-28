@@ -9,12 +9,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,6 +25,7 @@ import (
 	"github.com/jmrplens/ghchronicle/v2/internal/collect"
 	"github.com/jmrplens/ghchronicle/v2/internal/config"
 	"github.com/jmrplens/ghchronicle/v2/internal/ghapi"
+	"github.com/jmrplens/ghchronicle/v2/internal/migrate"
 	"github.com/jmrplens/ghchronicle/v2/internal/render"
 	"github.com/jmrplens/ghchronicle/v2/internal/run"
 	"github.com/jmrplens/ghchronicle/v2/internal/sink"
@@ -132,14 +136,18 @@ func (b buildFacts) line() string {
 
 // buildLine is the line for the running binary.
 func buildLine() string {
-	return self.line()
+	return self.line() + clockLine()
 }
 
 // options is what the command line asked for, once parseFlags has read it.
 // One value rather than a dozen loose pointers, so the run functions below can
 // be handed the whole answer and take from it what they need.
 type options struct {
-	path     string
+	path string
+	// envFile is the credentials file to read into the environment before
+	// the configuration expands its ${VAR}: what systemd's EnvironmentFile
+	// does, for the systems and the shells that have none.
+	envFile  string
 	once     bool
 	list     bool
 	showVer  bool
@@ -152,6 +160,12 @@ type options struct {
 	// the alternative is a typo that empties a store.
 	uninstall string
 	yes       bool
+	// migrate prints what this release would change in every configured
+	// store, and changes nothing; with yes it applies every pending change,
+	// and with migrateOthers also the ones in a store holding rows of
+	// accounts this configuration does not collect.
+	migrate       bool
+	migrateOthers bool
 	// publishDashboard reconciles the Grafana datasource and dashboard for
 	// every store this writes to, then exits. Like backfillStatus it asks
 	// GitHub nothing, so it needs no token.
@@ -162,8 +176,12 @@ type options struct {
 	// retry is how long a backfill waits before going back for the families a
 	// pass left behind. Zero never goes back, which is what it did before
 	// this existed.
-	retry    time.Duration
-	since    string
+	retry time.Duration
+	since string
+	// families is -families as given, and only the names it lists: a
+	// backfill of those families and no other.
+	families string
+	only     []string
 	card     string
 	theme    string
 	layout   string
@@ -187,6 +205,9 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&o.path, "config", "config.yaml", "path to the configuration file")
+	fs.StringVar(&o.envFile, "env-file", "",
+		"read NAME=value lines from this file into the environment before the configuration is read, "+
+			"leaving any variable already set as it is; without it, "+config.EnvFileVariable+" names one")
 	fs.BoolVar(&o.once, "once", false, "run one sweep and exit")
 	fs.BoolVar(&o.list, "list", false, "list the repositories that would be collected and exit")
 	fs.BoolVar(&o.showVer, "version", false,
@@ -202,7 +223,15 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		"remove what this put in place and exit: "+strings.Join(uninstallTargets, ", ")+
 			", comma separated; prints the list and removes nothing without -yes")
 	fs.BoolVar(&o.yes, "yes", false,
-		"go ahead with -uninstall rather than only listing what it would remove")
+		"go ahead with -uninstall or -migrate rather than only listing what it would do")
+	fs.BoolVar(&o.migrate, "migrate", false,
+		"print, for every configured store, what an earlier release left there in a shape this one no longer "+
+			"writes and what bringing it along would take, then exit; changes nothing without -yes, and with "+
+			"it applies every pending change and reads the history it cleared again")
+	fs.BoolVar(&o.migrateOthers, strings.TrimPrefix(flagOthers, "-"), false,
+		"with -migrate -yes, also apply a change to a store that holds rows of accounts this configuration "+
+			"does not collect, which come back only when whoever collects them reads them again, or whose "+
+			"rows could not be compared with it")
 	fs.BoolVar(&o.publishDashboard, "publish-dashboard", false,
 		"publish the Grafana dashboard and the datasource it reads from, then exit; "+
 			"needs the grafana section of the config and asks GitHub nothing")
@@ -210,6 +239,9 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 		"print how far the backfill in progress has got, and exit; asks GitHub nothing and writes nothing")
 	fs.DurationVar(&o.retry, "backfill-retry", 0,
 		"after a backfill ends with families left, wait this long and go back for them, until a pass records nothing new; zero does not go back")
+	fs.StringVar(&o.families, "families", "",
+		"with -backfill, walk only these families, comma separated; -groups lists them. Its checkpoint is refused by "+
+			"a backfill of other families, and theirs by it")
 	fs.StringVar(&o.card, "card", "", "run one sweep and write a summary SVG to this path")
 	fs.StringVar(&o.theme, "card-theme", "auto",
 		"card theme: dark, light, auto, or both to write the light card at -card and the dark one beside it with _dark before the extension")
@@ -232,8 +264,60 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 	fs.BoolVar(&o.layouts, "card-layouts", false, "list the card layouts and their fields, then exit")
 	fs.BoolVar(&o.groups, "groups", false, "list the metric groups and the families in each, then exit")
 	fs.BoolVar(&o.cardOnly, "card-only", false, "with -card, write the SVG and nothing else")
-	err := fs.Parse(args[1:])
-	return o, err
+	if err := fs.Parse(args[1:]); err != nil {
+		return o, err
+	}
+	// A command line that asks for something no run does is refused the way
+	// one that does not parse is, rather than run as if the flag were not
+	// there: -migrate-others on a sweep would say nothing and change nothing.
+	if o.migrateOthers && !o.migrate {
+		err := errors.New(flagOthers + " goes with -migrate -yes")
+		fmt.Fprintln(stderr, err)
+		return o, err
+	}
+	var err error
+	if o.only, err = onlyFamilies(o); err != nil {
+		fmt.Fprintln(stderr, err)
+		return o, err
+	}
+	if o.setup {
+		given := false
+		fs.Visit(func(f *flag.Flag) { given = given || f.Name == "config" })
+		if o.path, err = setupPath(o.path, given); err != nil {
+			fmt.Fprintln(stderr, err)
+			return o, err
+		}
+	}
+	return o, nil
+}
+
+// onlyFamilies reads -families: every name a family, each once, and only
+// beside -backfill, which is the one run that walks some families and not
+// others on purpose. A name that is not a family is refused rather than
+// walked as nothing, which is what a misspelled one would otherwise be: a
+// backfill that finishes at once having read none of what it was asked for.
+func onlyFamilies(o options) ([]string, error) {
+	if strings.TrimSpace(o.families) == "" {
+		if o.families != "" {
+			return nil, errors.New("-families names no family")
+		}
+		return nil, nil
+	}
+	if !o.backfill {
+		return nil, errors.New("-families goes with -backfill")
+	}
+	var out []string
+	for name := range strings.SplitSeq(o.families, ",") {
+		name = strings.TrimSpace(name)
+		if !slices.Contains(config.Families(), name) {
+			return nil, fmt.Errorf("-families: %q is not a family; -groups lists them", name)
+		}
+		if !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // exitProcess is every exit execute takes, so a test can drive execute through
@@ -242,8 +326,10 @@ func parseFlags(args []string, stderr io.Writer) (options, error) {
 // never returns, and a test's replacement does.
 //
 // It is an exit rather than a status execute hands back on purpose. A fatal
-// error leaves without closing the sinks or the log file, as it always has,
-// and a returned status would run those deferred closes first.
+// error leaves without closing the log file, as it always has, and a returned
+// status would run that deferred close first. The sinks are closed before the
+// exit a failed or stopped sweep takes, since closing them saves the write
+// ledger, and left open before that.
 var exitProcess = os.Exit
 
 // notifyContext is how execute learns of SIGINT and SIGTERM. It is a variable
@@ -265,13 +351,14 @@ func execute(args []string, stdout, stderr io.Writer) {
 		return
 	}
 
-	if ranBeforeConfig(o, stdout, stderr) {
+	envWarnings, goOn := beforeConfig(o, stdout, stderr)
+	if !goOn {
 		return
 	}
 
 	cfg, err := config.LoadWith(o.path, config.Relax{
 		NoSinks: o.cardOnly,
-		NoToken: o.backfillStatus || o.publishDashboard || o.uninstall != "",
+		NoToken: o.needsNoToken(),
 	})
 	if err != nil {
 		fatal(stderr, err)
@@ -282,7 +369,9 @@ func execute(args []string, stdout, stderr io.Writer) {
 	if logCloser != nil {
 		defer func() { _ = logCloser.Close() }()
 	}
-	for _, w := range cfg.Warnings() {
+	warnFrozen(logger)
+	for _, w := range append(envWarnings, cfg.Warnings()...) {
+		//#nosec G706 -- each warning is built from the operator's own configuration and environment, never from an answer of GitHub's
 		logger.Warn(w)
 	}
 	logSelection(cfg, logger)
@@ -295,47 +384,385 @@ func execute(args []string, stdout, stderr io.Writer) {
 		return
 	}
 
-	// A one-shot run exits when the sweep does, so an exporter it starts would
-	// serve nobody, and starting one collides with the port a long-running
-	// instance already holds. The push sinks all still run.
-	oneShot := o.once || o.backfill || o.card != ""
-	sinks, err := buildSinks(cfg, logger, oneShot)
+	// Before anything is read from the state file, so that a service that
+	// waited for a migration starts from what the migration left.
+	lock, goOn := holdIfServing(ctx, cfg, !o.oneShot(), logger, stderr)
+	if !goOn {
+		return
+	}
+	defer func() { _ = lock.Release() }()
+	ledgerLock, keep, state, goOn := holdLedgerAndOpenState(ctx, cfg, &o, logger, stderr)
+	if !goOn {
+		return
+	}
+	defer func() { _ = ledgerLock.Release() }()
+	sinks, ledger, err := buildSinks(cfg, logger, o.oneShot(), keep)
 	if err != nil {
 		fatal(stderr, err)
 		return
 	}
+	if o.migrate {
+		// Only -migrate -yes gets this far: the dry run was answered above,
+		// and builds no sink.
+		migrateAndClose(ctx, migration{cfg: cfg, api: api, sinks: sinks, log: logger}, o, stdout, stderr)
+		return
+	}
 
 	accumulator, sinks := withCard(cfg, o, sinks)
-	defer func() {
+	closeSinks := sync.OnceFunc(func() {
 		for _, s := range sinks {
 			_ = s.Close()
 		}
-	}()
+	})
+	defer closeSinks()
 
 	publishOnStart(ctx, cfg, o, logger)
 
-	runner := newRunner(cfg, api, sinks, logger, &o)
+	runner := sweepRunner(cfg, api, sinks, ledger, state, logger, &o)
+	m := migration{api: api, sinks: sinks, ledger: ledger, log: logger, retry: o.retry}
+	if err = stampStores(ctx, runner, cfg, &o, m); err != nil {
+		closeSinks()
+		fatal(stderr, err)
+		return
+	}
+	declareTables(ctx, sinks, logger)
+	err = runMode(ctx, runner, cfg, accumulator, &o, logger)
+	// Before the error is looked at, because a sweep that failed or was
+	// stopped still learned what it asked, and the next start pays for
+	// whatever is not written here.
+	if saveErr := runner.SaveCache(); saveErr != nil {
+		logger.Warn("cache file not saved", "file", cfg.CacheFile(), "err", saveErr)
+	}
+	if err != nil {
+		// Closed first for the same reason, which fatal's exit would skip:
+		// closing is what saves the write ledger, and a -once stopped by a
+		// signal or a timer, or one a failure ended, has recorded every row
+		// a store took up to there. Left unsaved, the next run sent them all
+		// again, which on InfluxDB 3 Core is a file per partition.
+		closeSinks()
+		fatal(stderr, err)
+	}
+}
+
+// runMode runs what the command line asked for once the stores are stamped: a
+// backfill's walk, a one-shot sweep or card, or the service's loop until its
+// context ends.
+func runMode(ctx context.Context, runner *run.Runner, cfg *config.Config, accumulator *render.Accumulator,
+	o *options, logger *slog.Logger,
+) error {
+	var err error
 	switch {
 	case o.backfill:
-		err = runBackfill(ctx, runner, cfg, accumulator, &o, logger)
+		err = runBackfill(ctx, runner, cfg, accumulator, o, logger)
 	case o.once || o.card != "":
-		err = runSweep(ctx, runner, accumulator, &o, logger)
+		err = runSweep(ctx, runner, accumulator, o, logger)
+	case ctx.Err() != nil:
+		// A service stopped while a migration read back what it cleared,
+		// which can take minutes: what it wrote is in the stores and its
+		// checkpoint says where it got to, so the next start resumes it, and
+		// the first sweep would be one the stop has already cut. A one-shot
+		// run goes on to its sweep or its walk, which say how a stop left
+		// them.
 	default:
+		// A service runs for weeks, so what a migration set aside is purged
+		// between its sweeps once it has been kept its day, rather than at
+		// the next restart. Nothing is asked of a store until a copy is due.
+		runner.AfterSweep = func(ctx context.Context) {
+			purging(migration{cfg: cfg, state: runner.State, log: logger}, false).Run(ctx)
+		}
 		// Serve ends when the context does, and a stop asked for by a signal
 		// is a clean exit, not a failure.
 		if err = runner.Serve(ctx); err != nil && ctx.Err() != nil {
 			err = nil
 		}
 	}
-	if err != nil {
-		fatal(stderr, err)
+	return err
+}
+
+// stampStores brings the state file's record of each store up to date before
+// the first sweep marks anything, which is what lets it tell a first start
+// from an upgrade, and then brings along what an upgrade left in them. A
+// card-only run writes to no store and saves no state, so it records nothing
+// and has nothing to bring along. m carries the run's API client, sinks,
+// ledger and logger; the rest is filled in here.
+//
+// Then each store is told whether it receives each run and job at its own
+// instant, which the plan the start made decides, before anything is written.
+//
+// The one failure it returns is the configured accounts' check, which the
+// start runs before it applies anything (see migrateOnStart).
+func stampStores(ctx context.Context, runner *run.Runner, cfg *config.Config, o *options, m migration) error {
+	if o.cardOnly {
+		return nil
 	}
+	m.cfg, m.state, m.configPath, m.fresh = cfg, runner.State, o.path, runner.State.Fresh()
+	m.accounts = runner.CheckAccountsOnce
+	// Before Stamp, which settles the difference it looks for.
+	runner.Retargeted = migrate.Retargeted(runner.State, cfg)
+	for _, store := range runner.Retargeted {
+		m.log.Info("this store's sink points somewhere other than the state file recorded, so everything is "+
+			"sent to it again and the jobs of the runs the cache file remembers are listed again", "sink", store)
+	}
+	for _, w := range migrate.Stamp(runner.State, cfg, version) {
+		m.log.Warn(w)
+	}
+	// Before anything is written: a migration applied by an earlier run has
+	// to be forgotten by this run's ledger too.
+	saltLedger(m.ledger, runner.State)
+	plan, err := migrateOnStart(ctx, m, !o.oneShot())
+	if err != nil {
+		return err
+	}
+	moveStores(m.sinks, migrate.Instants(plan, runner.State), m.log)
+	shapeStores(m.sinks, migrate.Shapes(plan, runner.State), m.log)
+	holdStores(m.sinks, migrate.Undecided(plan, runner.State), askAgain(m.cfg),
+		migrate.Unanswered(plan, runner.State), m.log)
+	return nil
+}
+
+// shapeStores tells each store behind sink.Settle which tags of an old shape
+// it still holds, and so is handed back from their fields. A store the plan
+// does not name keeps what it was built with: the dumps get the new shape
+// from the start, and every store that keeps rows the old one until the plan
+// says it holds none.
+func shapeStores(sinks []sink.Sink, shapes map[string]map[string]map[string]string, log *slog.Logger) {
+	for _, s := range sinks {
+		settled, ok := s.(*sink.Settled)
+		if !ok {
+			continue
+		}
+		old, named := shapes[s.Name()]
+		if !named {
+			continue
+		}
+		settled.Shape(old)
+		for measurement, carry := range old {
+			log.Debug("this store holds the old shape: each tag is put back from its field", "sink", s.Name(),
+				"measurement", measurement, "tags", strings.Join(slices.Sorted(maps.Keys(carry)), ","))
+		}
+	}
+}
+
+// moveStores tells each store behind sink.Settle which measurements it now
+// receives at each item's own instant. A store the plan does not name keeps
+// what it was built with: the dumps and Graphite are moved from the start,
+// and every store that keeps rows waits for the plan to say it holds none on
+// the second.
+func moveStores(sinks []sink.Sink, moved map[string]map[string]bool, log *slog.Logger) {
+	for _, s := range sinks {
+		settled, ok := s.(*sink.Settled)
+		if !ok {
+			continue
+		}
+		of, named := moved[s.Name()]
+		if !named {
+			continue
+		}
+		settled.Move(func(measurement string) bool { return of[measurement] })
+		for measurement, at := range of {
+			log.Debug("where the store receives each item", "sink", s.Name(), "measurement", measurement,
+				"own_instant", at)
+		}
+	}
+}
+
+// holdAgain is how long a store held back (see holdStores) is left before it
+// is asked again: long enough that a store that does not answer costs a sweep
+// one question, not one a repository, and short enough that the service's
+// next tick finds it asked.
+const holdAgain = 2 * time.Minute
+
+// holdStores keeps runs and jobs back from each store that neither said at
+// this start whether it holds them on the second nor has a record that says,
+// until it answers, and so with the measurements of a reshape it did not say
+// the shape of. Sent the second or the instant, or either shape, on a guess,
+// such a store doubles every one read again, which on the Action's new state
+// file is a month of runs: held back, they are refused, the family stays
+// unmarked, and they are read again once the store has said.
+func holdStores(sinks []sink.Sink, undecided map[string][]string,
+	ask func(store string) func(context.Context) (sink.Decision, error), why map[string]error, log *slog.Logger,
+) {
+	for _, s := range sinks {
+		settled, ok := s.(*sink.Settled)
+		if !ok {
+			continue
+		}
+		held := undecided[s.Name()]
+		if len(held) == 0 {
+			continue
+		}
+		settled.Hold(held, ask(s.Name()), holdAgain, why[s.Name()])
+		log.Warn("this store did not say whether it holds these on the second or in an earlier shape, and nothing "+
+			"on record does: they are held back from it until it answers, and read again then",
+			"sink", s.Name(), "measurements", strings.Join(held, ","), "err", why[s.Name()])
+	}
+}
+
+// askAgain asks one store what the start asked it about each move and each
+// reshape, within the time the start gave it.
+func askAgain(cfg *config.Config) func(store string) func(context.Context) (sink.Decision, error) {
+	return func(store string) func(context.Context) (sink.Decision, error) {
+		return func(ctx context.Context) (sink.Decision, error) {
+			ctx, cancel := context.WithTimeout(ctx, storeQuestionTimeout)
+			defer cancel()
+			// The store is held only when no record settles its moves and
+			// reshapes, which an empty record answers the same, and the
+			// runner's own is not read from a writer's goroutine.
+			in := migrate.Input{Config: cfg, State: &run.State{}, Release: version, Now: time.Now()}
+			moved, old, err := in.AskInstants(ctx, store)
+			if err != nil {
+				return sink.Decision{}, err
+			}
+			return sink.Decision{Moved: func(measurement string) bool { return moved[measurement] }, Old: old}, nil
+		}
+	}
+}
+
+// holdLedgerAndOpenState takes the write ledger for the run, when it keeps
+// one, and then reads the state file: in that order, so that a -once that
+// waited for the one before it starts from the marks, the cache file and the
+// ledger that one left, and runs only what is still due. It reports whether
+// the run goes on; when it does not, any exit it needed has been taken.
+func holdLedgerAndOpenState(ctx context.Context, cfg *config.Config, o *options, logger *slog.Logger,
+	stderr io.Writer,
+) (ledgerLock *run.Lock, keep bool, state *run.State, goOn bool) {
+	ledgerLock, keep, err := holdLedger(ctx, cfg, o.ledgerHolder(), onceWait(cfg, o), logger)
+	if busy, ok := errors.AsType[*ledgerBusyError](err); ok {
+		// Nothing is lost by ending here: what is due now is still due at
+		// the next start, which a schedule makes soon.
+		//#nosec G706 -- fixed text, this configuration's own lock path, and the holder another ghchronicle wrote there
+		logger.Warn(busy.Error(), "holder", busy.held.Holder.String(), "lock", busy.held.Path,
+			"waited", busy.waited.Round(time.Second).String())
+		return nil, false, nil, false
+	}
+	if err != nil {
+		// A stop asked for while it waited is a clean exit, as for the
+		// service waiting for the state file.
+		if ctx.Err() == nil {
+			fatal(stderr, err)
+		}
+		return nil, false, nil, false
+	}
+	if state, err = openState(cfg, o); err != nil {
+		_ = ledgerLock.Release()
+		fatal(stderr, err)
+		return nil, false, nil, false
+	}
+	return ledgerLock, keep, state, true
+}
+
+// openState is the state file this run reads, once the command line is held
+// to the configuration, which is what a run needs before it builds a sink.
+//
+// A backfill of a family the configuration switches off is refused here,
+// before the start asks GitHub or the stores anything about migrations or
+// applies one, since the walk would read none of it. A run that writes to the
+// stores refuses a state file it cannot read, which is where a migration
+// records the history it still owes them (see run.OpenState); a card-only run
+// writes to none and saves nothing, so it reads what it can as every release
+// did.
+func openState(cfg *config.Config, o *options) (*run.State, error) {
+	if err := walkable(cfg, o.only); err != nil {
+		return nil, err
+	}
+	if o.cardOnly && o.card != "" {
+		return run.LoadState(cfg.StateFile), nil
+	}
+	return run.OpenState(cfg.StateFile)
+}
+
+// oneShot says the run ends after what it was asked to do rather than
+// serving. Such a run starts no exporter, since it would serve nobody and its
+// port collides with the one a long-running instance holds, and it does not
+// hold the state file: the push sinks still all run.
+func (o *options) oneShot() bool {
+	return o.once || o.backfill || o.card != "" || o.migrate
+}
+
+// ledgerHolder is who the run holds the write ledger as, empty for a run that
+// keeps none: see holdLedger.
+//
+// The service and a sweep that writes to the stores, a -once or a card with
+// sinks, keep it, saving it on their way out so that the next run sends only
+// what changed. A backfill holds it too, writing everything it walks, since it
+// is how a store that lacks rows is filled, and recording what it wrote over:
+// see sink.Ledger.WriteThrough. A card-only run writes to no store, and
+// -migrate -yes reads again what it cleared and writes it whole, the salt it
+// records making every later run's ledger forget that measurement in that
+// store.
+func (o *options) ledgerHolder() string {
+	switch {
+	case o.cardOnly, o.migrate:
+		return ""
+	case o.backfill:
+		return run.HeldByBackfill
+	case o.oneShot():
+		return run.HeldByOneShot
+	}
+	return run.HeldByService
+}
+
+// onceWait is how long a -once waits for another one-shot run holding the
+// write ledger before it ends without sweeping, zero for every other run,
+// which waits for as long as it takes.
+//
+// A -once is started again on a schedule, so the one that finds the ledger
+// held for longer than the configuration's shortest cadence has nothing to
+// wait for that the next start does not run, and one that waited for ever
+// behind a run that hung would be joined by another at every start.
+func onceWait(cfg *config.Config, o *options) time.Duration {
+	if o.ledgerHolder() != run.HeldByOneShot {
+		return 0
+	}
+	var shortest time.Duration
+	for _, family := range config.Families() {
+		if every, on := cfg.Interval(family); on && every > 0 && (shortest == 0 || every < shortest) {
+			shortest = every
+		}
+	}
+	if shortest == 0 {
+		return time.Hour
+	}
+	return shortest
+}
+
+// needsNoToken says whether the run asked for can do without a GitHub token:
+// the runs that report on a configuration or on its stores ask GitHub nothing
+// they cannot do without, and -migrate, which asks for the repository list,
+// says in its plan what it could not compare when there is no token.
+func (o *options) needsNoToken() bool {
+	return o.backfillStatus || o.publishDashboard || o.uninstall != "" || o.migrate
+}
+
+// loadEnvFile reads the credentials file -env-file names, or the one
+// GHCHRONICLE_ENV_FILE names without it, into the process's environment, and
+// returns what is worth a warning once there is a logger to give it. Before
+// -setup too, which offers what the environment holds as its answers.
+func loadEnvFile(path string) ([]string, error) {
+	if path == "" {
+		path = os.Getenv(config.EnvFileVariable)
+	}
+	if path == "" {
+		return nil, nil
+	}
+	warnings, err := config.LoadEnvFile(path, os.LookupEnv, os.Setenv)
+	if err != nil {
+		return warnings, fmt.Errorf("the credentials file: %w", err)
+	}
+	return warnings, nil
 }
 
 // readCommandLine parses args and answers the flags that print and stop. It
 // reports whether the run goes on; when it does not, any exit it needed has
 // been taken.
 func readCommandLine(args []string, stdout, stderr io.Writer) (options, bool) {
+	// Before every command, -version included: a frozen build that fell back
+	// to the wall clock would pass its suite on three clocks again.
+	if frozen.err != nil {
+		fmt.Fprintln(stderr, "ghchronicle:", frozen.err)
+		exitProcess(2)
+		return options{}, false
+	}
 	o, err := parseFlags(args, stderr)
 	if err != nil {
 		// What flag.ExitOnError does: help asked for is a success, anything
@@ -350,13 +777,33 @@ func readCommandLine(args []string, stdout, stderr io.Writer) (options, bool) {
 	return o, !printOnly(&o, stdout)
 }
 
-// newRunner is the sweep scheduler for the run the command line asked for.
+// sweepRunner is the runner execute sweeps with: newRunner's, holding the
+// state openState read and telling the ledger each sweep's instant, which is
+// the runner's own clock and so a frozen build's instant.
+func sweepRunner(cfg *config.Config, api *ghapi.Client, sinks []sink.Sink, ledger *sink.Ledger,
+	state *run.State, logger *slog.Logger, o *options,
+) *run.Runner {
+	runner := newRunner(cfg, api, sinks, logger, o)
+	runner.State = state
+	if o.backfill {
+		// Before anything is written: see options.ledgerHolder.
+		ledger.WriteThrough()
+	}
+	runner.OnSweep = ledger.BeginSweep
+	runner.Refill, runner.RefillEveryStart = ledgerForgot(cfg, ledger, o.oneShot())
+	return runner
+}
+
+// newRunner is the sweep scheduler for the run the command line asked for,
+// with no state: execute hands it the one openState read.
 func newRunner(cfg *config.Config, api *ghapi.Client, sinks []sink.Sink,
 	logger *slog.Logger, o *options,
 ) *run.Runner {
 	return &run.Runner{
-		Cfg: cfg, API: api, Sinks: sinks,
-		State: run.LoadState(cfg.StateFile), Log: logger,
+		Cfg: cfg, API: api, Sinks: sinks, Log: logger, Now: sweepClock(),
+		// Every kind of run reads it, and every kind but a card-only one and
+		// a backfill writes it back: see run.Runner's CacheFile.
+		CacheFile: cfg.CacheFile(),
 		// Only the in-memory exporter needs it, and only when it will serve:
 		// a push sink has already delivered what it collected, and -once
 		// starts no exporter to fill. What -once does not do is collect every
@@ -468,26 +915,27 @@ func newAPI(cfg *config.Config, backfill bool, logger *slog.Logger) *ghapi.Clien
 	return api
 }
 
-// reported runs the flags that answer a question and return, and says whether
-// one of them did.
+// beforeConfig is what comes before the configuration is read: the
+// credentials file its ${VAR} are filled from, and the modes that run without
+// one. It returns the warnings for the logger the configuration makes, and
+// whether the run goes on to read it.
 //
-// Together rather than as two branches of execute, which each new one would
-// grow by two: they have the same shape, they write to stdout, and the run
-// ends after them.
-// ranBeforeConfig handles the modes that come before the configuration is
-// read, and says whether one of them did.
-//
-// Only -setup so far, and its whole reason is that one: the ordinary time to
-// run it is when there is no configuration yet, so loading one first would
-// refuse the very case it exists for.
-func ranBeforeConfig(o options, stdout, stderr io.Writer) bool {
-	if !o.setup {
-		return false
+// Only -setup runs without one so far, and its whole reason is that: the
+// ordinary time to run it is when there is no configuration yet, so loading
+// one first would refuse the very case it exists for.
+func beforeConfig(o options, stdout, stderr io.Writer) ([]string, bool) {
+	warnings, err := loadEnvFile(o.envFile)
+	if err != nil {
+		fatal(stderr, err)
+		return nil, false
 	}
-	if err := setupFrom(context.Background(), o, os.Stdin, stdout); err != nil {
+	if !o.setup {
+		return warnings, true
+	}
+	if err = setupFrom(context.Background(), o, os.Stdin, stdout); err != nil {
 		fatal(stderr, err)
 	}
-	return true
+	return nil, false
 }
 
 // withCard adds the thing that draws the SVG to the destinations, when one
@@ -510,6 +958,12 @@ func withCard(cfg *config.Config, o options, sinks []sink.Sink) (*render.Accumul
 	return accumulator, append(sinks, accumulator)
 }
 
+// reported runs the flags that answer a question and return, and says whether
+// one of them did.
+//
+// Together rather than as two branches of execute, which each new one would
+// grow by two: they have the same shape, they write to stdout, and the run
+// ends after them.
 func reported(ctx context.Context, o options, cfg *config.Config,
 	api *ghapi.Client, stdout, stderr io.Writer,
 ) bool {
@@ -518,13 +972,20 @@ func reported(ctx context.Context, o options, cfg *config.Config,
 	case o.backfillStatus:
 		// This run asks GitHub nothing: it reads the file a backfill leaves
 		// behind and prints it.
-		err = reportBackfill(cfg, o.path, stdout, time.Now())
+		err = reportBackfill(cfg, o.path, stdout, now())
 	case o.publishDashboard:
 		// This one asks GitHub nothing either. It talks to Grafana instead.
 		err = publishDashboards(ctx, cfg, stdout)
 	case o.uninstall != "":
 		// Nor this one, which takes away rather than collects.
 		err = uninstall(ctx, cfg, o.uninstall, o.yes, stdout)
+	case o.migrate && !o.yes:
+		// This one asks GitHub for the repository list and, through
+		// followRenames, what each old name and each name of somebody
+		// else's repository the stores hold is now, and the stores what
+		// they hold. With -yes it changes them, which takes the sinks and is
+		// not a report.
+		err = migratePlan(ctx, cfg, api, o.path, stdout, time.Now())
 	case o.list:
 		err = listRepositories(ctx, api, cfg, stdout)
 	default:
@@ -654,12 +1115,27 @@ func reportBackfill(cfg *config.Config, configPath string, stdout io.Writer, now
 	if !inProgress {
 		fmt.Fprintln(stdout, "no backfill in progress")
 		fmt.Fprintf(stdout, "  the checkpoint one leaves behind is not there: %s\n", shownPath(path))
-		return nil
+	} else {
+		fmt.Fprintln(stdout, "backfill in progress")
+		reportWalk(progress, path, config.CommandLine(configPath, resumeFlags(cfg, progress.Scope)...), stdout, now)
 	}
+	// The refill of a migration keeps a checkpoint of its own, and is said
+	// only when there is one: most runs never have a refill to make.
+	path = cfg.RefillProgressFile()
+	if progress, inProgress, err = run.ReadProgress(path); err != nil || !inProgress {
+		return err
+	}
+	fmt.Fprintln(stdout, "refill in progress, reading back what a migration cleared")
+	fmt.Fprintf(stdout, "  writing      %s\n", writtenBy(progress.Scope.Measurements))
+	reportWalk(progress, path, config.CommandLine(configPath, flagMigrate, flagYes)+
+		", or the next start under migrate: auto", stdout, now)
+	return nil
+}
 
+// reportWalk is the lines a checkpoint says about its walk.
+func reportWalk(progress *run.Progress, path, resume string, stdout io.Writer, now time.Time) {
 	left := progress.Unfinished()
 	families, inFlight, repos := progress.Where()
-	fmt.Fprintln(stdout, "backfill in progress")
 	fmt.Fprintf(stdout, "  started      %s (%s ago)\n",
 		progress.Started.Format(time.RFC3339), since(progress.Started, now))
 	fmt.Fprintf(stdout, "  last written %s ago\n", since(progress.Updated, now))
@@ -672,8 +1148,31 @@ func reportBackfill(cfg *config.Config, configPath string, stdout io.Writer, now
 	}
 	fmt.Fprintf(stdout, "  written by   %s\n", progress.WrittenBy)
 	fmt.Fprintf(stdout, "  checkpoint   %s\n", path)
-	fmt.Fprintf(stdout, "  resume       ghchronicle -config %s -backfill\n", configPath)
-	return nil
+	fmt.Fprintf(stdout, "  resume       %s\n", resume)
+}
+
+// resumeFlags is what resumes a backfill's checkpoint: -backfill, and what
+// the walk was asked for that the configuration alone does not ask, since a
+// resume under anything else is refused as another walk.
+func resumeFlags(cfg *config.Config, scope run.Scope) []string {
+	flags := []string{"-backfill"}
+	if scope.Since != strings.TrimSpace(cfg.Backfill.Since) && scope.Since != "" {
+		flags = append(flags, "-backfill-since", scope.Since)
+	}
+	if every := run.ScopeOf(cfg, "").Families; !slices.Equal(scope.Families, every) &&
+		len(scope.Families) > 0 && len(scope.Families) < len(every) {
+		flags = append(flags, "-families", strings.Join(scope.Families, ","))
+	}
+	return flags
+}
+
+// writtenBy names what a refill writes where.
+func writtenBy(measurements map[string][]string) string {
+	parts := make([]string, 0, len(measurements))
+	for _, store := range slices.Sorted(maps.Keys(measurements)) {
+		parts = append(parts, strings.Join(measurements[store], ",")+" to "+store)
+	}
+	return quotedList(parts)
 }
 
 // since is how long ago an instant was, rounded to the second, and never
@@ -695,14 +1194,18 @@ func shownPath(path string) string {
 	return path
 }
 
-// sweep still writes the one row each has, the date it was archived, and a
-// backfill collects them in full.
+// listRepositories prints what a sweep collects, one repository a line, and
+// then the archived repositories the filter sets aside. A sweep still writes
+// two rows for each of those, the date it was archived and its lifetime
+// totals, which is where the account's stars and forks count it, and a
+// backfill collects the rest of it.
 func listRepositories(ctx context.Context, api *ghapi.Client, cfg *config.Config, stdout io.Writer) error {
-	found, err := collect.Discover(ctx, api, &collect.Filter{
-		User: cfg.Targets.User, Orgs: cfg.Targets.Orgs, Repos: cfg.Targets.Repos,
-		Exclude: cfg.Targets.Exclude, IncludeForks: cfg.Targets.IncludeForks,
-		IncludeArchived: cfg.Targets.IncludeArchived, IncludePrivate: cfg.Targets.PrivateIncluded(),
-	})
+	// The former names a sweep found are read from the state file, which
+	// this only reads, so an exclude entry naming one lists what a sweep
+	// collects.
+	filter := run.DiscoveryFilter(cfg, false)
+	filter.Former = run.LoadState(cfg.StateFile).Former()
+	found, err := collect.Discover(ctx, api, filter)
 	if err != nil {
 		return err
 	}
@@ -710,7 +1213,7 @@ func listRepositories(ctx context.Context, api *ghapi.Client, cfg *config.Config
 		fmt.Fprintln(stdout, r.FullName)
 	}
 	for _, r := range found.Archived {
-		fmt.Fprintln(stdout, r.FullName, "(archived: the archive date only; a backfill collects it)")
+		fmt.Fprintln(stdout, r.FullName, "(archived: its archive date and lifetime totals; a backfill collects the rest)")
 	}
 	return nil
 }
@@ -734,17 +1237,22 @@ func runBackfill(ctx context.Context, runner *run.Runner, cfg *config.Config,
 	if o.since != "" {
 		bound = o.since
 	}
-	runner.BackfillSince, err = config.Backfill{Since: bound}.SinceTime(time.Now())
+	runner.BackfillSince, err = config.Backfill{Since: bound}.SinceTime(now())
 	if err != nil {
 		return err
+	}
+	scope := run.ScopeOf(cfg, bound)
+	if o.only != nil {
+		// walkable has refused a family this configuration switches off,
+		// before the start: see execute.
+		runner.Only, scope = set(o.only), scope.Narrowed(o.only, nil)
+		logger.Info("backfill of some families only", "families", strings.Join(o.only, ","))
 	}
 	// Opened before anything is collected, because the one thing it can say is
 	// that this walk must not be resumed, and a refusal is only worth
 	// something before the quota is spent. The bound goes in as it was
 	// spelled, not as it just resolved: see run.Scope.
-	if runner.Progress, err = run.OpenProgress(
-		cfg.BackfillProgressFile(), version, run.ScopeOf(cfg, bound), time.Now(),
-	); err != nil {
+	if runner.Progress, err = run.OpenProgress(cfg.BackfillProgressFile(), version, scope, now()); err != nil {
 		return err
 	}
 	if runner.BackfillSince.IsZero() {
@@ -777,6 +1285,29 @@ func runBackfill(ctx context.Context, runner *run.Runner, cfg *config.Config,
 			"complete_before_this_process", len(runner.Progress.Complete))
 	}
 	return writeCards(accumulator, files, o, logger)
+}
+
+// set is a list as a set.
+func set(names []string) map[string]bool {
+	out := make(map[string]bool, len(names))
+	for _, n := range names {
+		out[n] = true
+	}
+	return out
+}
+
+// walkable refuses a family -families names that this configuration switches
+// off. A backfill runs only what the configuration collects, so such a family
+// would be walked as nothing and the backfill would end at once, complete,
+// having read none of it.
+func walkable(cfg *config.Config, families []string) error {
+	for _, f := range families {
+		if _, enabled := cfg.Interval(f); !enabled {
+			return fmt.Errorf("-families: this configuration switches %s off, so a backfill would read none of it; "+
+				"give it a cadence under every.families to walk it", f)
+		}
+	}
+	return nil
 }
 
 // runSweep runs one sweep and, when one was asked for, draws the card from
@@ -894,15 +1425,198 @@ func cardOptions(o *options, theme string) *render.Options {
 	}
 }
 
-func buildSinks(cfg *config.Config, log *slog.Logger, oneShot bool) ([]sink.Sink, error) {
+// ledgerForgot reports whether no write ledger remembers what the stores hold
+// at this start, so that every point is offered to them again: a -once beside
+// the service opens none, a backfill writes through its own and holds nothing
+// back, `dedupe_file: off`, a store's own `dedupe: false` and the SQL sink of a
+// one-shot run (sqlDedupe) keep none for it, and a ledger file that was
+// deleted, which is how a wiped store is filled again, reads empty. See
+// run.Runner's Refill for what the runner does with it.
+//
+// everyStart says the answer is the configuration's and not this start's: a
+// run that opens no ledger or writes through it, a store that keeps none, and
+// sinks none of which can keep one (Loki, OTLP, the exporter, stdout, the
+// file) forget at every start alike. Only a ledger this configuration keeps
+// that reads empty is news, the deleted file above among it, and the runner
+// says so at Info for that one alone: said at every start, it was the one line
+// a cron job, the Action and a Docker one-shot printed about a ledger they kept
+// none of up to 2.10.0.
+func ledgerForgot(cfg *config.Config, ledger *sink.Ledger, oneShot bool) (forgot, everyStart bool) {
+	s := cfg.Sinks
+	var own []*bool
+	if s.Influx != nil {
+		own = append(own, s.Influx.Dedupe)
+	}
+	if s.Telegraf != nil {
+		own = append(own, s.Telegraf.Dedupe)
+	}
+	if s.Graphite != nil {
+		own = append(own, s.Graphite.Dedupe)
+	}
+	if s.SQL != nil {
+		own = append(own, sqlDedupe(s.SQL, oneShot))
+	}
+	if s.Postgres != nil {
+		own = append(own, s.Postgres.Dedupe)
+	}
+	if s.Elasticsearch != nil {
+		own = append(own, s.Elasticsearch.Dedupe)
+	}
+	for _, on := range own {
+		if !config.Enabled(on) {
+			return true, true
+		}
+	}
+	switch {
+	case ledger == nil, ledger.WritesThrough():
+		return true, true
+	case ledger.Len() > 0:
+		return false, false
+	case len(own) == 0:
+		return true, true
+	default:
+		return true, false
+	}
+}
+
+// sqlDedupe is whether the SQL sink keeps the write ledger: as its own
+// setting says, which by default is on, except in a run that ends with its
+// sweep, where only `dedupe: true` set in so many words keeps it.
+//
+// The SQL sink's write is done once the statements are in the file or on
+// standard output, and nothing tells it whether they were ever loaded: psql
+// reading a -once through a pipe goes on past a statement it refused, and a
+// file can rotate away before whatever loads it has. Recorded as taken, a row
+// of a past day was then held back from the next -once for good, where up to
+// 2.10.0 the next one sent it again and PostgreSQL took it as the same row.
+// What the ledger spares a -once is InfluxDB 3 Core's files, which a SQL load
+// does not make. The service keeps it, as it always has.
+func sqlDedupe(q *config.SQLSink, oneShot bool) *bool {
+	if oneShot && q.Dedupe == nil {
+		off := false
+		return &off
+	}
+	return q.Dedupe
+}
+
+// lokiLookbacks is how far back each Loki stream looks, for the families this
+// configuration runs; a family that is off writes nothing to look for. Every
+// line is dated at a moment only the next pass of its family can see: a
+// release at its publication, first seen by the repo pass after it, a fork at
+// its creation by the forks pass twelve hours on. One that happened just
+// after a pass read it is a cadence old when the next pass writes, plus
+// however late that pass runs, and max_age alone left it out, every later
+// pass seeing it only older: up to 2.8.1 at the defaults, eleven forks in
+// twelve. So a stream looks back its family's cadence plus max_age, which lets
+// a pass be as late as the sink lets any entry be.
+func lokiLookbacks(cfg *config.Config, maxAge time.Duration) map[string]time.Duration {
+	out := map[string]time.Duration{}
+	for _, s := range sink.LokiStreams() {
+		if every, ok := cfg.Interval(s.Family); ok {
+			out[s.Kind] = every + maxAge
+		}
+	}
+	return out
+}
+
+// holdLedger takes the write ledger for a run that holds it as kind, and says
+// whether the run keeps it.
+//
+// One process at a time keeps a ledger file. Each loads it when it starts and
+// saves the whole of it when it ends, so two beside each other would each put
+// back what it loaded, which only costs rewrites, and the order they wrote in
+// could leave the file saying a row went out at one value where the store holds
+// the other: a -once that read an alert open wrote it after one that read it
+// fixed, the ledger recording fixed, and every later run offering fixed and
+// holding it back, for a row of a past day for ever. A backfill that kept none
+// beside a -once was the same: a value it read before the -once wrote over it
+// at a newer one, and the ledger saying the newer.
+//
+// So a -once waits for a -once before it, which on a schedule is one that ran
+// past the next start, up to wait, past which it ends with a *ledgerBusyError; it
+// does not wait for a backfill, which runs for hours, and ends at once. A
+// backfill waits for a -once, and a service for either. Beside a service,
+// which keeps its ledger for as long as it runs, a -once or a backfill keeps
+// none and writes every row it offers, as both did up to 2.10.0.
+//
+// A lock file that cannot be made at all is said, and the ledger kept, as
+// holdStateFile does for the service: refused, a directory that takes no lock
+// would have cost the service its ledger.
+func holdLedger(ctx context.Context, cfg *config.Config, kind string, wait time.Duration, logger *slog.Logger,
+) (*run.Lock, bool, error) {
+	path := cfg.LedgerLockFile()
+	if kind == "" || path == "" {
+		return nil, false, nil
+	}
+	var waitingSince time.Time
+	for {
+		lock, err := run.TakeLock(path, kind, version, time.Now())
+		if err == nil {
+			return lock, true, nil
+		}
+		held, isHeld := run.IsHeld(err)
+		switch {
+		case !isHeld:
+			logger.Warn("the write ledger cannot be locked, so a -once beside this run could save it over this one's",
+				"lock", path, "err", err)
+			return nil, true, nil
+		case held.Holder.Run == run.HeldByService && kind != run.HeldByService:
+			logger.Warn("a ghchronicle service keeps this write ledger, so this run keeps none and writes every row "+
+				"it offers", "holder", held.Holder.String(), "lock", held.Path)
+			return nil, false, nil
+		case held.Holder.Run == run.HeldByBackfill && kind == run.HeldByOneShot:
+			return nil, false, &ledgerBusyError{held: held, backfill: true}
+		case waitingSince.IsZero():
+			logger.Info("waiting for the run holding the write ledger to finish", "holder", held.Holder.String(),
+				"lock", held.Path)
+			waitingSince = time.Now()
+		case wait > 0 && time.Since(waitingSince) >= wait:
+			return nil, false, &ledgerBusyError{held: held, waited: time.Since(waitingSince)}
+		}
+		pause := lockPoll
+		if wait > 0 {
+			pause = min(pause, wait)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		case <-time.After(pause):
+		}
+	}
+}
+
+// ledgerBusyError is a -once that ends without sweeping because another run holds
+// the write ledger: a backfill, or a one-shot run still holding it past the
+// -once's wait.
+type ledgerBusyError struct {
+	held     *run.HeldError
+	waited   time.Duration
+	backfill bool
+}
+
+func (e *ledgerBusyError) Error() string {
+	if e.backfill {
+		return "a backfill holds the write ledger, so this run sweeps nothing: the first start after it ends runs " +
+			"what is due"
+	}
+	return "another run still holds the write ledger, so this run sweeps nothing: the next start runs what is due"
+}
+
+// buildSinks builds the configured sinks, and hands back the write ledger they
+// share, nil when this run opens none. keep is holdLedger's answer.
+func buildSinks(cfg *config.Config, log *slog.Logger, oneShot, keep bool) ([]sink.Sink, *sink.Ledger, error) {
 	var out []sink.Sink
 
-	// One ledger, shared by the stores that keep history. It answers per sink,
-	// so a destination that was down still gets everything on its next write.
-	// A one-shot run never opens it: it writes once and exits, so there is
-	// nothing to save, and a card render must not be able to prune it.
+	// One ledger, shared by the stores that keep history. It answers per sink
+	// and records only what its sink took, so a destination that was down is
+	// sent whatever a later pass offers again, which is what a family whose
+	// rows it refused reads again: see run.Runner.taken.
+	// A -once keeps it as the service does, and saves it on its way out: on a
+	// schedule it offers the same history every run. A backfill keeps it
+	// writing through, and a card-only run and -migrate -yes open none: see
+	// options.ledgerHolder.
 	var ledger *sink.Ledger
-	if !oneShot && cfg.Sinks.DedupeFile != "off" {
+	if keep && cfg.Sinks.DedupeFile != "off" {
 		ledger = sink.LoadLedger(cfg.Sinks.DedupeFile, cfg.Sinks.DedupeAge(), 0)
 		log.Debug("loaded the written-points ledger",
 			"file", cfg.Sinks.DedupeFile, "points", ledger.Len())
@@ -924,7 +1638,7 @@ func buildSinks(cfg *config.Config, log *slog.Logger, oneShot bool) ([]sink.Sink
 		influx.OnReject = func(line string) {
 			log.Error("influxdb rejected a line as unparseable", "line", line)
 		}
-		out = append(out, sink.OnlyChanged(influx, dedupe(i.Dedupe)))
+		out = append(out, oldShaped(sink.Settle(sink.OnlyChanged(influx, dedupe(i.Dedupe)), nil)))
 	}
 	if o := cfg.Sinks.OTLP; o != nil {
 		otlp := sink.NewOTLP(o.Endpoint, o.Service, o.Headers, o.Raw, o.Batch, cfg.GitHub.HTTPTimeout())
@@ -933,53 +1647,73 @@ func buildSinks(cfg *config.Config, log *slog.Logger, oneShot bool) ([]sink.Sink
 		out = append(out, otlp)
 	}
 	if l := cfg.Sinks.Loki; l != nil {
-		out = append(out, sink.NewLoki(l.URL, l.TenantID, l.Labels, l.Batch, l.Age(), cfg.GitHub.HTTPTimeout()))
+		loki := sink.NewLoki(l.URL, l.TenantID, l.Labels, l.Batch, l.Age(), cfg.GitHub.HTTPTimeout())
+		loki.Lookback = lokiLookbacks(cfg, loki.MaxAge)
+		out = append(out, loki)
 	}
 	if f := cfg.Sinks.File; f != nil {
-		out = append(out, sink.NewFile(f.Path, f.Format, f.MaxBytes, f.Keep))
+		// A dump keeps nothing an instant could double: it is what the
+		// collector found, each item at its own instant. Replayed into a store
+		// an earlier release wrote, it waits for that store's -migrate -yes.
+		out = append(out, sink.Settle(sink.NewFile(f.Path, f.Format, f.MaxBytes, f.Keep), sink.Moved))
 	}
 	if p := cfg.Sinks.Prometheus; p != nil && !oneShot {
 		exporter := sink.NewProm(p.Listen, p.Path)
 		// Started here rather than lazily, so a port already in use is an
 		// error at start-up instead of a silently missing exporter.
 		if err := exporter.Start(); err != nil {
-			return nil, fmt.Errorf("prometheus exporter: %w", err)
+			return nil, nil, fmt.Errorf("prometheus exporter: %w", err)
 		}
 		out = append(out, exporter)
 	}
 	if t := cfg.Sinks.Telegraf; t != nil {
-		out = append(out, sink.OnlyChanged(
+		out = append(out, oldShaped(sink.Settle(sink.OnlyChanged(
 			sink.NewTelegraf(t.URL, t.Username, t.Password, t.Batch, cfg.GitHub.HTTPTimeout()),
 			dedupe(t.Dedupe),
-		))
+		), nil)))
 	}
 	if g := cfg.Sinks.Graphite; g != nil {
-		out = append(out, sink.OnlyChanged(
+		// A path holds one value a second, so an item's own instant lands
+		// where it was; and a path is a node per tag, so Graphite keeps the
+		// old shape of every reshape, which its panels read.
+		out = append(out, oldShaped(sink.Settle(sink.OnlyChanged(
 			sink.NewGraphite(g.Addr, g.Prefix, g.Batch, cfg.GitHub.HTTPTimeout()),
 			dedupe(g.Dedupe),
-		))
+		), sink.Moved)))
 	}
 	if s := cfg.Sinks.SQL; s != nil {
-		out = append(out, sink.OnlyChanged(sink.NewSQL(s.Dialect, s.Path, s.MaxBytes, s.Keep), dedupe(s.Dedupe)))
+		out = append(out, oldShaped(sink.Settle(sink.OnlyChanged(sink.NewSQL(s.Dialect, s.Path, s.MaxBytes, s.Keep),
+			dedupe(sqlDedupe(s, oneShot))), nil)))
 	}
 	if s := cfg.Sinks.Postgres; s != nil {
-		out = append(out, sink.OnlyChanged(sink.NewPostgres(s.DSN, s.Batch), dedupe(s.Dedupe)))
+		out = append(out, oldShaped(sink.Settle(sink.OnlyChanged(sink.NewPostgres(s.DSN, s.Batch), dedupe(s.Dedupe)), nil)))
 	}
 	if e := cfg.Sinks.Elasticsearch; e != nil {
 		es := sink.NewElasticsearch(e.URL, e.Prefix, e.Username, e.Password, e.APIKey, e.Batch, cfg.GitHub.HTTPTimeout())
 		es.OnReject = func(reason string) {
 			log.Error("elasticsearch rejected a document", "reason", reason)
 		}
-		out = append(out, sink.OnlyChanged(es, dedupe(e.Dedupe)))
+		out = append(out, oldShaped(sink.Settle(sink.OnlyChanged(es, dedupe(e.Dedupe)), nil)))
 	}
 	if cfg.Sinks.Stdout {
 		if cfg.Sinks.StdoutFormat == "json" {
-			out = append(out, sink.NewStdoutJSON())
+			out = append(out, sink.Settle(sink.NewStdoutJSON(), sink.Moved))
 		} else {
-			out = append(out, sink.NewStdout())
+			out = append(out, sink.Settle(sink.NewStdout(), sink.Moved))
 		}
 	}
-	return out, nil
+	return out, ledger, nil
+}
+
+// oldShaped is a store that keeps rows as it is built: every measurement a
+// reshape made fields of in its old shape, as it is moved to no instant, until
+// the plan of the start says otherwise (see shapeStores). A run that makes no
+// plan, a card's, writes the shape every store held before the reshape.
+func oldShaped(s sink.Sink) sink.Sink {
+	if settled, ok := s.(*sink.Settled); ok {
+		settled.Shape(migrate.OldShapes())
+	}
+	return s
 }
 
 // writeCard renders the SVG through a temporary file, so a reader watching the
@@ -1001,10 +1735,32 @@ func writeCard(path string, c *render.Card, opts *render.Options) error {
 // `..` before it looks at the disk, while Linux and macOS walk every step and
 // fail on one that does not exist; read as written, `out/../card.svg` is the
 // card beside out on all three, whether or not out is there.
+//
+// The temporary file is always a new one. A mode is only asked for when a file
+// is created, so one left there readable by everyone would keep its own and
+// the rename would carry it over, to a card and to the credentials alike.
 func replaceFile(path string, data []byte) error {
+	return replaceFileMode(path, data, 0o600)
+}
+
+// replaceFileMode is replaceFile for a file that others are meant to read,
+// such as a systemd unit, which is why the mode is the caller's. The umask
+// still applies, and can only take permissions away.
+func replaceFileMode(path string, data []byte, mode os.FileMode) error {
 	path = filepath.Clean(path)
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

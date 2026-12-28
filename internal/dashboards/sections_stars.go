@@ -4,6 +4,43 @@ import "fmt"
 
 // ── Stars and forks ─────────────────────────────────────────────────────────
 
+// archivedStarsLeftOut is what the star curve and the bars say about the
+// repositories the filter sets aside. An archived one that is not collected
+// writes gh_repo_total and no gh_repo or gh_star_day, so the Overview's Stars
+// counts it and these two do not: on 2026-12-08 the Overview read 481, the 402
+// of the 56 repositories collected and 79 of the 17 archived, and the curve
+// ended at 403.
+const archivedStarsLeftOut = "Archived repositories the filter sets aside are not here; " +
+	"the Overview's Stars counts them."
+
+// forkCounted is the rows of the forks GitHub counts, added up as SUM(forks):
+// forks is 1 for a fork listed, which every fork either list returned is and
+// only a remembered fork a read of the REST list to its end no longer holds is
+// not, and not of an account GitHub hides, and 0 otherwise; a row folds the
+// forks made of one repository in one second (sink.Settle), so it may count
+// two. A row written before 2.12.0 of a fork deleted since carries no listed
+// and is left out, as is every row of a repository no longer collected.
+const forkCounted = "listed IS NOT NULL"
+
+// forkListed is the rows a table of forks lists: one that GitHub counts a
+// fork of, which a fold of one second keeps listed while either is.
+const forkListed = "listed = true AND forks > 0"
+
+// forksRead is gh_fork as a query that names listed reads it: with the
+// column whether or not the table has one, as runsRead reads the runs and for
+// the same reason. 2.12.0 adds listed, and a table holds it only once a forks
+// pass of 2.12.0 has written a fork to it, so a store holding only the rows
+// 2.11.0 wrote refused Forks over time, Forks gained over time and the Forks
+// table whole ("No field named listed", measured against production's
+// InfluxDB 3 Enterprise and on PostgreSQL 18): until the first forks pass
+// after the upgrade, and for good in a store the forks family no longer
+// writes to. Such a store counts no fork until then, as forkCounted says.
+// PostgreSQL reads listed through to_jsonb of the row instead (pgForksRead).
+const forksRead = "(SELECT * FROM gh_fork UNION ALL BY NAME SELECT CAST(NULL AS BOOLEAN) AS listed WHERE false)"
+
+// forksReadAs is forksRead under the table's own name.
+const forksReadAs = forksRead + " AS gh_fork"
+
 func stars(b *builder) []Panel {
 	// The star counts read gh_star_day, the daily history GitHub serves for
 	// every repository, and not gh_star: Stars gained over time in every
@@ -26,7 +63,7 @@ func stars(b *builder) []Panel {
 	// here. Of the 17 repositories that gained a star in two years, nine
 	// gained between one and three, against 40 and 37 for the two busiest:
 	// the legend ran to 17 entries and hid 86 pixels of the plot behind them.
-	perDay := topSeries("gh_star_day", "repo", "stars", "stars", RF)
+	perDay := topRepoSeries("gh_star_day", "stars", "stars", RF)
 	// The curve starts from the stars given before the range, so it is a
 	// star count rather than the range's gains, on the same scale as the
 	// Prometheus gauge. The forks are drawn the same way from gh_fork, each
@@ -71,56 +108,62 @@ func stars(b *builder) []Panel {
 	// rewrites, zeros included: about six hundred on the account this was
 	// written against, estimated rather than measured, where gh_star opened
 	// 991.
-	climb := func(table, name, before, per string) string {
+	//
+	// `where` is the filter both halves apply: the repositories picked, and
+	// for the forks only those GitHub counts (forkCounted).
+	climb := func(table, name, before, per, where string) string {
 		return "SELECT time, (SELECT " + before + " FROM " + table + " WHERE time < $__timeFrom()" +
-			" AND " + RF + `) + SUM(n) OVER (ORDER BY time) AS "` + name + `" FROM (` +
+			" AND " + where + `) + SUM(n) OVER (ORDER BY time) AS "` + name + `" FROM (` +
 			"SELECT time, SUM(n) AS n FROM (" +
 			"SELECT " + timeBin + ", " + per + " AS n FROM " + table +
-			" WHERE $__timeFilter(time) AND " + RF + " GROUP BY 1" +
+			" WHERE $__timeFilter(time) AND " + where + " GROUP BY 1" +
 			" UNION ALL SELECT $__timeFrom(), 0" +
 			" UNION ALL SELECT $__timeTo(), 0) a GROUP BY 1) x ORDER BY time"
 	}
-	curve := climb("gh_star_day", "Stars", "COALESCE(SUM(stars), 0)", "SUM(stars)")
-	forksTS := climb("gh_fork", "Forks", "COUNT(*)", "COUNT(*)")
+	curve := climb("gh_star_day", "Stars", "COALESCE(SUM(stars), 0)", "SUM(stars)", RF)
+	forksTS := climb(forksReadAs, "Forks", "COALESCE(SUM(forks), 0)", "SUM(forks)", RF+" AND "+forkCounted)
 	// user_url is the collector's, the one url the dashboards used to build
 	// by hand: every other link is a value GitHub returned, so this one is too.
-	newest := `SELECT user AS "User", time AS "Starred at", repo AS "Repository",` +
+	// The stargazer is a field since 2.12.0, read in either shape (loginsRead).
+	newest := `SELECT ` + loginOf("gh_star", stargazer) + ` AS "User", time AS "Starred at", repo AS "Repository",` +
 		` user_url AS "Link"` +
-		" FROM gh_star WHERE $__timeFilter(time) AND " + RF + " ORDER BY time DESC LIMIT 50"
+		" FROM " + loginsRead("gh_star", stargazer) + " WHERE $__timeFilter(time) AND " + RF +
+		` ORDER BY time DESC, full_name, "User" LIMIT 50`
 	// Twelve bars and the rest folded: the axis of a bar per repository was
-	// cut off at the bottom of the panel.
-	byRepo := otherRows(`SELECT repo AS "Repository", stars AS "Stars",`+
-		" ROW_NUMBER() OVER (ORDER BY stars DESC) AS rn FROM ("+
+	// cut off at the bottom of the panel. A bar per full name, named by
+	// repoNameSQL, since the fold groups by the label.
+	byRepo := otherRows(`SELECT `+repoNameSQL+` AS "Repository", stars AS "Stars",`+
+		" ROW_NUMBER() OVER (ORDER BY stars DESC, full_name) AS rn FROM ("+
 		latestPerRepo([]string{"stars"})+") WHERE stars > 0", "Repository", "Stars", 12)
 	// One series per repository, where gh_star had one per stargazer, and
 	// the value is the day's count rather than a 1 to be counted.
 	dayPath := rp("gh_star_day", "stars")
-	dayRepo := gn("gh_star_day", "repo")
 
-	byRepoGR, byRepoGRtf := gTbl(fmt.Sprintf("sortByMaxima(%s)",
-		rowsOf(rp("gh_repo", "stars"), gn("gh_repo", "repo"))),
+	byRepoGR, byRepoGRtf := gTbl(grOtherBy(12, "sortByMaxima",
+		rowsOf(fmt.Sprintf("keepLastValue(%s)", rp("gh_repo", "stars")), gn("gh_repo", "repo"))),
 		"Repository", []col{{"lastNotNull", "Stars"}})
-	byRepoES, byRepoEStf := esTbl("gh_repo", []any{b.tm("repo", 500)}, []any{b.mNewest("stars")},
-		[]named{{"repo.keyword", "Repository"}, {"stars", "Stars"}}, []string{ESF})
+	byRepoES, byRepoEStf := esTbl("gh_repo", b.tmRepo(500), []any{b.mNewest("stars")},
+		[]named{{"repo.keyword", "Repository"}, {"stars", "Stars"}}, []string{ESF},
+		hideColumns(panelFullNameField))
 
 	// Graphite keeps no names, so its twin of the newest stargazers was
 	// always a count per repository; reading the history makes it the same
 	// count Stars gained over time draws, repositories with a hidden list
 	// included, rather than a count of its own.
-	newestGR, newestGRtf := gTbl(fmt.Sprintf(`groupByNode(%s, %d, "sum")`,
-		dayPath, dayRepo), "Repository", []col{{"sum", "Stars"}})
+	newestGR, newestGRtf := gTbl(grGroupBy(dayPath, "gh_star_day", "sum", "repo"),
+		"Repository", []col{{"sum", "Stars"}})
 	newestES, newestEStf := b.esRaw("gh_star", 50, []named{
 		{"@timestamp", "Starred at"},
-		{"user", "User"},
+		{"stargazer", "User"},
 		{"repo", "Repository"},
 		{"user_url", "Link"},
 	}, []string{ESF})
 
 	return []Panel{
 		panel("timeseries", "Stars gained over time", box{W: 12, H: 8, X: 0, Y: 0}, []Target{sqlTS(perDay)}, &P{
-			Prom: []Target{daily(fmt.Sprintf(
-				"sum by (repo) (increase(github_stars_gained_total{%s}[1d]))", PF,
-			), "{{repo}}")},
+			Prom: []Target{daily(promOtherOverTime(fmt.Sprintf(
+				"sum by (full_name, repo) (increase(github_stars_gained_total{%s}[1d]))", PF,
+			), "full_name, repo", "repo"), "{{repo}}")},
 			Desc: "Stars per day from GitHub's daily star history, which it serves for " +
 				"every repository whatever the token may see of its stargazers. Each day " +
 				"is GitHub's Pacific calendar day, so a star given in a European morning " +
@@ -143,7 +186,7 @@ func stars(b *builder) []Panel {
 				"time holds every repository's count.",
 			Opts:    mergeOpts(Opts{"bars": true, "stack": true}, dayBins),
 			SQLOpts: seriesOpts,
-			GR:      []Target{grq(perBucket(dayPath, dayRepo))},
+			GR:      []Target{grq(grOther(topSeriesKept, perRepoBucket(dayPath, "gh_star_day")))},
 			// Only the days that hold a star. The sums are the same without
 			// the filter, but the terms bucket ranks repositories by document
 			// count, and every repository writes a zero row for each day of
@@ -151,7 +194,8 @@ func stars(b *builder) []Panel {
 			// past fifty repositories the ones kept are arbitrary, and below
 			// it every starless one stands in the legend at zero, which the
 			// SQL stores drop with HAVING.
-			ES: []Target{b.esDaily("gh_star_day", b.mSum("stars"), "repo", "", []string{ESF, "stars:>0"}, "")},
+			ES:     []Target{b.esDaily("gh_star_day", b.mSum("stars"), "repo", "", []string{ESF, "stars:>0"}, "")},
+			ESDesc: esUnfolded(esDailyTerms, "repositories", "series"),
 		}),
 		panel("timeseries", "Stars over time", box{W: 12, H: 8, X: 12, Y: 0}, []Target{sqlTS(curve)}, &P{
 			Prom: []Target{promq(fmt.Sprintf("sum(github_repo_stars{%s})", PF), legend("Stars"))},
@@ -166,36 +210,38 @@ func stars(b *builder) []Panel {
 				"no longer lists, but a star given more than thirty weeks ago and later " +
 				"taken back can stay in it, so it can also sit above. Against GitHub " +
 				"Enterprise Server, which does not serve the history, the curve is empty " +
-				"in those two stores. " + bucketFollowsRange,
+				"in those two stores. " + archivedStarsLeftOut + " " + bucketFollowsRange,
 			Opts: dayBins,
 			PromDesc: "In Prometheus the curve is the repositories' star count as the " +
 				"exporter read it, so it starts the day the exporter did and sits at " +
 				"GitHub's count.",
-			GR: []Target{grq(fmt.Sprintf(`alias(%s, "Stars")`,
-				latestSum(rp("gh_repo", "stars"))))},
+			GR: []Target{grq(fmt.Sprintf(`alias(summarize(%s, %s, "last"), "Stars")`,
+				latestSum(rp("gh_repo", "stars")), grBin("1d")))},
 			GRDesc: grSnapshot,
 			ES:     []Target{b.esSnapshotStack("gh_repo", "stars")},
 			ESOpts: esStacked, ESDesc: esSnapshot,
 		}),
 		panel("barchart", "Stars by repository", box{W: 12, H: 8, X: 0, Y: 8}, []Target{sqlT(byRepo)}, &P{
-			Prom:     []Target{promTbl(fmt.Sprintf("topk(12, sum by (repo) (github_repo_stars{%s}) > 0)", PF))},
-			Desc:     "The twelve most starred; the rest are one bar called other.",
+			Prom:     []Target{promTbl(fmt.Sprintf("topk(12, max by (full_name, repo) (github_repo_stars{%s}) > 0)", PF))},
+			Desc:     "The twelve most starred; the rest are one bar called other. " + archivedStarsLeftOut,
 			PromDesc: "Prometheus shows the twelve and folds nothing.",
-			PromTF:   []any{organize(map[string]string{"repo": "Repository", "Value": "Stars"}, nil, nil)},
+			PromTF:   []any{organize(map[string]string{"repo": "Repository", "Value": "Stars"}, nil)},
 			GR:       byRepoGR, GRTF: byRepoGRtf,
-			ES: byRepoES, ESTF: byRepoEStf,
+			ES: byRepoES, ESTF: byRepoEStf, ESDesc: esUnfolded(500, "repositories", "bar"),
 		}),
 		panel("table", "Recent stars", box{W: 12, H: 8, X: 12, Y: 8}, []Target{sqlT(newest)}, &P{
 			Prom: []Target{promTbl(fmt.Sprintf(
-				"sum by (repo) (increase(github_stars_gained_total{%s}[$__range])) > 0", PF,
+				"sum by (full_name, repo) (increase(github_stars_gained_total{%s}[$__range])) > 0", PF,
 			))},
-			PromTF: []any{organize(map[string]string{"repo": "Repository", "Value": "Stars"}, nil, nil)},
-			Desc: "The newest stargazers, one row each. A repository whose stargazer list " +
+			PromTF: []any{organize(map[string]string{"repo": "Repository", "Value": "Stars"}, nil)},
+			Desc: "The newest stargazers, one row each; two stars given to one repository in the " +
+				"same second are one row naming both. A repository whose stargazer list " +
 				"GitHub hides from this token (since July 2026 it serves the list only to " +
 				"a repository's admins and collaborators) has its stars in the panels " +
 				"above and no names here.",
 			PromDesc: "Prometheus keeps no stargazer identity, so this is the stars gained " +
-				"per repository over the range instead. " + sinceStart + " The table counts the " +
+				"per repository over the range instead, and the User and Starred at columns " +
+				"are not in it. " + sinceStart + " The table counts the " +
 				"stargazer list, as Stars gained over time does here, so a repository " +
 				"whose list is hidden is in neither and has its stars only in Stars over " +
 				"time and Stars by repository.",
@@ -204,21 +250,26 @@ func stars(b *builder) []Panel {
 			GR:        newestGR, GRTF: newestGRtf,
 			GRDesc: "Graphite has no way to sort by date, so this is the stars gained per " +
 				"repository over the range instead, from the daily star history, which " +
-				"counts every repository. GitHub Enterprise Server does not serve that " +
+				"counts every repository and names no stargazer: the User and Starred at " +
+				"columns are not in it. GitHub Enterprise Server does not serve that " +
 				"history, so against it this table is empty.",
 			GROver: []any{barCell("Stars", "short", 200)},
-			ES:     newestES, ESTF: newestEStf,
+			ES:     newestES, ESTF: newestEStf, ESDesc: esLoginNote,
 		}),
 		panel("timeseries", "Forks over time", box{W: 24, H: 7, X: 0, Y: 16}, []Target{sqlTS(forksTS)}, &P{
 			Prom: []Target{promq(fmt.Sprintf("sum(github_repo_forks{%s})", PF), legend("Forks"))},
 			Desc: "The fork count as it climbed, a running count of the forks each dated " +
 				"when it was made, so it reaches back to the first fork rather than to " +
 				"the day the collector started, and holds its last value to the end of " +
-				"the range. " + bucketFollowsRange,
+				"the range. Only the forks GitHub counts: a fork since deleted, or one of " +
+				"an account GitHub hides, stays in the store with `listed` false or " +
+				"`hidden` true and is not in the curve, which can sit one or two below " +
+				"GitHub's count, since that also counts forks no list shows. " +
+				"Archived repositories the filter sets aside are not here. " + bucketFollowsRange,
 			Opts:     dayBins,
 			PromDesc: "In Prometheus the curve starts the day the exporter did.",
-			GR: []Target{grq(fmt.Sprintf(`alias(%s, "Forks")`,
-				latestSum(rp("gh_repo", "forks"))))},
+			GR: []Target{grq(fmt.Sprintf(`alias(summarize(%s, %s, "last"), "Forks")`,
+				latestSum(rp("gh_repo", "forks")), grBin("1d")))},
 			GRDesc: "In Graphite the curve is the daily fork count as collected, so it starts the day the collector did.",
 			ES:     []Target{b.esSnapshotStack("gh_repo", "forks")},
 			ESOpts: esStacked,

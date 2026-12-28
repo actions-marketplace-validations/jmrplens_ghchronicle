@@ -49,6 +49,27 @@ type Pulls struct {
 	// the items are older than its bound, which the UPDATED_AT ordering makes
 	// a single cursor walk per connection.
 	Walk Walk
+	// Open asks for the open pull requests and issues only, whatever they
+	// were last updated. An open item is stamped at the start of each UTC
+	// day it is open, and one nobody touches keeps its updatedAt, so a read
+	// by updatedAt reaches it only while fewer items moved after it than the
+	// read asks for. With the newest fifty of every state as the day's read,
+	// 3 of the 26 open issues of jmrplens/gitlab-mcp-server had no row for
+	// one to five days between 2026-09-23 and 29, and on the 30th the oldest
+	// of them was 59th by updatedAt. GitHub filters by state in the same
+	// connection, so asking for the open ones reads each of them however
+	// long ago it moved.
+	Open bool
+	// NoStatus leaves an issue's status out of the query, for a server whose
+	// schema has no issue statuses: GitHub validates a document whole, so a
+	// field the schema lacks fails the query with no data at all (measured on
+	// 2026-12-14 with a field Issue does not have), and @include does not
+	// help. Its rows carry statusUnavailable instead.
+	NoStatus bool
+	// StatusRefused, when set, is told the first time a page is refused for
+	// asking an issue's status, so the caller can hand NoStatus to every
+	// later read of the process and pay the refused query once.
+	StatusRefused func()
 }
 
 const pullsQuery = `
@@ -60,12 +81,12 @@ query($owner: String!, $name: String!, $first: Int!, $threads: Int!, $prAfter: S
         updatedAt url
         number title state isDraft createdAt closedAt mergedAt
         additions deletions changedFiles
-        author { login __typename }
+        author { ` + actorFields + ` }
         authorAssociation
         labels(first: 10) { totalCount nodes { name } }
         reviews(first: 20) {
           totalCount
-          nodes { author { login __typename } state submittedAt url }
+          nodes { author { ` + actorFields + ` } state submittedAt url databaseId }
         }
         comments { totalCount }
         commits { totalCount }
@@ -87,7 +108,7 @@ query($owner: String!, $name: String!, $first: Int!, $threads: Int!, $prAfter: S
             resolvedBy { login }
             comments(first: 1) {
               totalCount
-              nodes { databaseId createdAt author { login __typename } }
+              nodes { databaseId createdAt author { ` + actorFields + ` } }
             }
           }
         }
@@ -98,7 +119,7 @@ query($owner: String!, $name: String!, $first: Int!, $threads: Int!, $prAfter: S
       nodes {
         updatedAt url
         number state createdAt closedAt
-        author { login __typename }
+        author { ` + actorFields + ` }
         comments { totalCount }
         reactions { totalCount }
         labels(first: 10) { nodes { name } }
@@ -107,6 +128,7 @@ query($owner: String!, $name: String!, $first: Int!, $threads: Int!, $prAfter: S
         subIssuesSummary { total completed }
         assignees(first: 1) { nodes { login } }
         milestone { title }
+        status { name category { key } }
         closedByPullRequestsReferences(first: 1, includeClosedPrs: true) {
           totalCount
           nodes { number }
@@ -115,6 +137,32 @@ query($owner: String!, $name: String!, $first: Int!, $threads: Int!, $prAfter: S
     }
   }
 }`
+
+// openPullsQuery is pullsQuery asking both connections for the open items
+// only: see Pulls.Open. Derived rather than written out, so the fields the
+// two read cannot drift apart.
+var openPullsQuery = strings.NewReplacer(
+	"after: $prAfter, orderBy:", "after: $prAfter, states: OPEN, orderBy:",
+	"after: $issueAfter, orderBy:", "after: $issueAfter, states: OPEN, orderBy:",
+).Replace(pullsQuery)
+
+// withoutStatus drops an issue's status from a query, for a server without
+// issue statuses: see Pulls.NoStatus. Derived, as openPullsQuery is, so the
+// rest of what the two read cannot drift apart.
+var withoutStatus = strings.NewReplacer("        status { name category { key } }\n", "")
+
+var (
+	noStatusPullsQuery     = withoutStatus.Replace(pullsQuery)
+	noStatusOpenPullsQuery = withoutStatus.Replace(openPullsQuery)
+)
+
+// statusUnavailable is an issue's status on a server that has no issue
+// statuses, beside noneTag for an issue that has none. In parentheses as
+// noneTag is, and not the bare `unavailable` of gh_security_setting, whose
+// status is GitHub's own short list: a status's name is whatever the
+// repository's owner called it, and the schema says new category keys will be
+// added, so a bare word could be an answer.
+const statusUnavailable = "(unavailable)"
 
 type pullNode struct {
 	UpdatedAt      time.Time  `json:"updatedAt"`
@@ -140,17 +188,8 @@ type pullNode struct {
 		Nodes      []labelNode `json:"nodes"`
 	} `json:"labels"`
 	Reviews struct {
-		TotalCount int `json:"totalCount"`
-		Nodes      []struct {
-			// The kind of author matters here: on this account the first
-			// review of nearly every pull request is a bot's, submitted
-			// seconds after it opened, and a time-to-first-review that
-			// counts those measures the bot rather than the wait.
-			Author      *actor     `json:"author"`
-			State       string     `json:"state"`
-			SubmittedAt *time.Time `json:"submittedAt"`
-			URL         string     `json:"url"`
-		} `json:"nodes"`
+		TotalCount int          `json:"totalCount"`
+		Nodes      []reviewNode `json:"nodes"`
 	} `json:"reviews"`
 	Comments      count `json:"comments"`
 	Commits       count `json:"commits"`
@@ -186,6 +225,23 @@ type pullNode struct {
 		TotalCount int          `json:"totalCount"`
 		Nodes      []threadNode `json:"nodes"`
 	} `json:"reviewThreads"`
+}
+
+// reviewNode is one review of a pull request.
+type reviewNode struct {
+	// The kind of author matters here: on this account the first review of
+	// nearly every pull request is a bot's, submitted seconds after it
+	// opened, and a time-to-first-review that counts those measures the bot
+	// rather than the wait.
+	Author      *actor     `json:"author"`
+	State       string     `json:"state"`
+	SubmittedAt *time.Time `json:"submittedAt"`
+	URL         string     `json:"url"`
+	// DatabaseID is the review's own id, the number at the end of its url,
+	// which gives it an instant of its own inside its second: two review
+	// bots answering one pull request in one second were kept apart only by
+	// the reviewer's login.
+	DatabaseID int64 `json:"databaseId"`
 }
 
 // pullStack is the stack a pull request belongs to: which stack it is, and how
@@ -225,9 +281,13 @@ type threadNode struct {
 // every review thread on this account is opened by one: measured on
 // jmrplens/Cloudflare-DNS-Updater, every thread author in a page of fifteen
 // pull requests had __typename Bot.
+//
+// DatabaseID is the account's GitHub id, which no rename changes (see
+// actorFields), and 0 for a deleted account.
 type actor struct {
-	Login    string `json:"login"`
-	Typename string `json:"__typename"`
+	Login      string `json:"login"`
+	Typename   string `json:"__typename"`
+	DatabaseID int64  `json:"databaseId"`
 }
 
 type issueNode struct {
@@ -262,6 +322,18 @@ type issueNode struct {
 	Milestone *struct {
 		Title string `json:"title"`
 	} `json:"milestone"`
+	// Status is the issue's place in the repository's issue statuses
+	// (Backlog, In progress, Done), null when it has none. Measured on
+	// 2026-12-14 over the newest hundred issues of jmrplens/gitlab-mcp-server:
+	// Done 81, Backlog 6, In progress 1, In review 1, Not planned 1 and none
+	// 10, at cost 1 as without it. No event records a change of status, so
+	// the value as of the last read is all there is.
+	Status *struct {
+		Name     string `json:"name"`
+		Category struct {
+			Key string `json:"key"`
+		} `json:"category"`
+	} `json:"status"`
 	// ClosedByPullRequestsReferences is asked of the issue because that is
 	// where the row is written, and it is one field on a node already being
 	// fetched. Not for the reason the audit gives: it says the pull request
@@ -326,25 +398,13 @@ func (p Pulls) Collect(ctx context.Context, c *ghapi.Client, repo Repo, now time
 		if issueAfter != "" {
 			vars["issueAfter"] = issueAfter
 		}
-		if err := c.GraphQL(ctx, pullsQuery, vars, &res); err != nil {
-			var tooLarge *ghapi.TooLargeError
-			if errors.As(err, &tooLarge) && first > 10 {
-				// Same cursor, half the page. A pull request carries its
-				// reviews, its timeline and now its review threads, so a
-				// hundred of them is more than the gateway will finish for a
-				// busy repository. Measured on 2026-09-10, three attempts out
-				// of three: First=100 with Threads=10 on
-				// jmrplens/gitlab-mcp-server is an HTML 502 after 10.8 s,
-				// where the same query at 50 answers in 7.6 to 9.5 s. The
-				// backfill therefore asks for 50 as well, and this path is
-				// the safety net for a repository busier than the one it was
-				// measured on rather than the normal way a backfill runs.
-				first /= 2
+		if err := c.GraphQL(ctx, p.query(), vars, &res); err != nil {
+			if statusRefused(&p, err) || halved(err, &first) {
 				vars["first"] = first
 				page--
 				continue
 			}
-			return points, err
+			return points, unlessGone(err, page)
 		}
 		if withPRs {
 			points = append(points, p.pullPoints(res.Repository.PullRequests.Nodes, base, now)...)
@@ -362,6 +422,66 @@ func (p Pulls) Collect(ctx context.Context, c *ghapi.Client, repo Repo, now time
 		res.Repository.Issues.Nodes = nil
 	}
 	return points, nil
+}
+
+// statusRefused reports whether err is a server refusing an issue's status,
+// and if so leaves it out of every later page and tells the caller: the same
+// page is asked again at once, so a server without issue statuses costs one
+// refused query, and the next read the caller builds does not ask it at all.
+func statusRefused(p *Pulls, err error) bool {
+	if p.NoStatus || !ghapi.UndefinedField(err, "Issue", "status") {
+		return false
+	}
+	p.NoStatus = true
+	if p.StatusRefused != nil {
+		p.StatusRefused()
+	}
+	return true
+}
+
+// halved reports whether err is the gateway giving up on the page, and if so
+// halves it, down to ten, for the same cursor to be asked again. A pull
+// request carries its reviews, its timeline and now its review threads, so a
+// hundred of them is more than the gateway will finish for a busy repository.
+// Measured on 2026-09-10, three attempts out of three: First=100 with
+// Threads=10 on jmrplens/gitlab-mcp-server is an HTML 502 after 10.8 s, where
+// the same query at 50 answers in 7.6 to 9.5 s. The backfill therefore asks
+// for 50 as well, and this path is the safety net for a repository busier
+// than the one it was measured on rather than the normal way a backfill runs.
+func halved(err error, first *int) bool {
+	var tooLarge *ghapi.TooLargeError
+	if !errors.As(err, &tooLarge) || *first <= 10 {
+		return false
+	}
+	*first /= 2
+	return true
+}
+
+// query is the document a page asks: every item or the open ones, with an
+// issue's status or without it.
+func (p Pulls) query() string {
+	switch {
+	case p.Open && p.NoStatus:
+		return noStatusOpenPullsQuery
+	case p.Open:
+		return openPullsQuery
+	case p.NoStatus:
+		return noStatusPullsQuery
+	}
+	return pullsQuery
+}
+
+// unlessGone is err, or nothing when the first page says the repository itself
+// is not there: deleted or hidden since the list of repositories was last
+// rebuilt, an hour ago at most. Every other family reads that as nothing here.
+// Read off the whole sentence and not through isSkippableGraphQL, because the
+// client keeps the type of an error and not the path it is about, and the page
+// asks for a great deal below the repository that can be refused on its own.
+func unlessGone(err error, page int) error {
+	if page == 1 && strings.HasPrefix(err.Error(), "graphql: NOT_FOUND: Could not resolve to a Repository") {
+		return nil
+	}
+	return err
 }
 
 // pullPoints renders one page of pull requests and their reviews.
@@ -480,14 +600,15 @@ func (p Pulls) pullPoints(nodes []pullNode, base map[string]string, now time.Tim
 		// from the first row and a query naming it does not fail on a
 		// database where no pull request has been reviewed yet.
 		fields["decision"] = orNone(pr.ReviewDecision)
+		authorFields(fields, "author", pr.Author)
 		points = append(points, sink.Point{
 			Measurement: "gh_pull_request",
 			Tags: merge(base, map[string]string{
-				// The number is what makes this a per-item measurement. Without
-				// it two pull requests by the same author in the same state
-				// share a series and the second silently replaces the first.
+				// The number is what makes this a per-item measurement, and
+				// what names it: the author is a field, since an account
+				// renamed would make the pull request a second row.
 				"number": strconv.Itoa(pr.Number),
-				"state":  pr.State, "author": actorLogin(pr.Author),
+				"state":  pr.State,
 			}),
 			Fields: fields,
 			Time:   stamp,
@@ -509,11 +630,27 @@ func reviewPoints(pr *pullNode, base map[string]string, points []sink.Point) []s
 		if rv.SubmittedAt == nil {
 			continue
 		}
+		fields := map[string]any{
+			"reviews":           1,
+			"seconds_to_review": int(rv.SubmittedAt.Sub(pr.CreatedAt).Seconds()),
+			"url":               rv.URL,
+			// The state is a field: an approval dismissed later reads
+			// DISMISSED under the same submittedAt, so as a tag the
+			// dismissal was a second row at the review's own instant.
+			// Under a new name so a database that already holds the tag
+			// column keeps accepting writes.
+			"review_state": rv.State,
+		}
+		// Both logins are fields: a renamed account made the review a
+		// second row while they were tags, and the review is named by its
+		// own instant instead (Own, below).
+		authorFields(fields, "author", pr.Author)
+		authorFields(fields, "reviewer", rv.Author)
+		withID(fields, "review_id", rv.DatabaseID)
 		points = append(points, sink.Point{
 			Measurement: "gh_pull_request_review",
 			Tags: merge(base, map[string]string{
 				"number": strconv.Itoa(pr.Number),
-				"author": actorLogin(pr.Author), "reviewer": actorLogin(rv.Author),
 				// The same distinction gh_review_thread draws, so a reviewers
 				// table can leave the bots out or show them apart: a bot
 				// answering in seconds next to a person answering in hours is
@@ -529,18 +666,13 @@ func reviewPoints(pr *pullNode, base map[string]string, points []sink.Point) []s
 				// but one.
 				"self": boolTag(isSelf(pr, rv.Author)),
 			}),
-			Fields: map[string]any{
-				"reviews":           1,
-				"seconds_to_review": int(rv.SubmittedAt.Sub(pr.CreatedAt).Seconds()),
-				"url":               rv.URL,
-				// The state is a field: an approval dismissed later reads
-				// DISMISSED under the same submittedAt, so as a tag the
-				// dismissal was a second row at the review's own instant.
-				// Under a new name so a database that already holds the tag
-				// column keeps accepting writes.
-				"review_state": rv.State,
-			},
-			Time: *rv.SubmittedAt,
+			Fields: fields,
+			Time:   *rv.SubmittedAt,
+			// Two reviews of one pull request in one second are two reviews:
+			// six pairs of review bots here were kept apart only by the
+			// reviewer's login. Each has an instant of its own inside the
+			// second, from its id, wherever the store has been moved.
+			Own: rv.DatabaseID,
 		})
 	}
 	return points
@@ -598,6 +730,7 @@ func threadPoints(pr *pullNode, base map[string]string, points []sink.Point) []s
 		if th.ResolvedBy != nil {
 			fields["resolved_by"] = th.ResolvedBy.Login
 		}
+		authorFields(fields, "author", opened.Author)
 		points = append(points, sink.Point{
 			Measurement: "gh_review_thread",
 			Tags: merge(base, map[string]string{
@@ -614,11 +747,11 @@ func threadPoints(pr *pullNode, base map[string]string, points []sink.Point) []s
 				// practice, and costs a collision rather than a dropped row
 				// if it is not.
 				// Every tag here is immutable, which is what lets the row
-				// converge: the thread, the pull request it sits on and who
-				// opened it cannot change after the fact.
+				// converge: the thread and the pull request it sits on cannot
+				// change after the fact. Who opened it can, by renaming the
+				// account, so the login is a field.
 				"thread": threadTag(opened.DatabaseID),
 				"number": strconv.Itoa(pr.Number),
-				"author": actorLogin(opened.Author),
 				// Who is asking matters more than usual here: on this account
 				// the reviewers are review bots, and a backlog of bot threads
 				// reads differently from a backlog of human ones.
@@ -654,6 +787,8 @@ func (p Pulls) issuePoints(nodes []issueNode, base map[string]string, now time.T
 			fields["seconds_open"] = int(now.Sub(is.CreatedAt).Seconds())
 		}
 		is.planning(fields)
+		is.status(fields, p.NoStatus)
+		authorFields(fields, "author", is.Author)
 		stamp := now.UTC().Truncate(24 * time.Hour)
 		if is.ClosedAt != nil {
 			stamp = *is.ClosedAt
@@ -673,16 +808,27 @@ func (p Pulls) issuePoints(nodes []issueNode, base map[string]string, now time.T
 type ItemCounts struct {
 	Pulls  int
 	Issues int
+	// OpenPulls and OpenIssues are what the day's read of every open item
+	// asks for. A cache file written before they existed decodes them as
+	// zero, which sizes that read at five a page until the totals family
+	// runs again, within the hour, and loses nothing: the read walks every
+	// page.
+	OpenPulls  int
+	OpenIssues int
 }
 
 // Most is the larger of the two, which is the page both connections share.
 func (c ItemCounts) Most() int { return max(c.Pulls, c.Issues) }
 
+// MostOpen is the larger of the two open counts, the page the day's read of
+// every open item shares between its connections.
+func (c ItemCounts) MostOpen() int { return max(c.OpenPulls, c.OpenIssues) }
+
 // ReadItemCounts reads the lifetime counts out of the points the totals
 // family emitted, keyed by full name, and writes them over into.
 //
 // The page below is sized from these rather than from a query of its own
-// because the numbers are already on their way to the sinks twice a day, and
+// because the numbers are already on their way to the sinks every hour, and
 // gh_repo_total is a wire format a dashboard reads, so its field names are
 // the ones here that cannot drift.
 func ReadItemCounts(points []sink.Point, into map[string]ItemCounts) {
@@ -696,8 +842,10 @@ func ReadItemCounts(points []sink.Point, into map[string]ItemCounts) {
 			continue
 		}
 		into[full] = ItemCounts{
-			Pulls:  fieldSum(p.Fields, "pulls_open", "pulls_merged", "pulls_closed"),
-			Issues: fieldSum(p.Fields, "issues_open", "issues_closed"),
+			Pulls:      fieldSum(p.Fields, "pulls_open", "pulls_merged", "pulls_closed"),
+			Issues:     fieldSum(p.Fields, "issues_open", "issues_closed"),
+			OpenPulls:  fieldSum(p.Fields, "pulls_open"),
+			OpenIssues: fieldSum(p.Fields, "issues_open"),
 		}
 	}
 }
@@ -723,6 +871,8 @@ func fieldSum(fields map[string]any, names ...string) int {
 // does. Measured against the live API on 2026-09-11 with the pull request
 // query at Threads=10, first 50 costs 8, 20 costs 3, 10 costs 2 and 5 costs
 // 1, on a repository with no pull requests at all as much as on the busiest.
+// Asked with dryRun on 2026-09-30, the query having grown since, 50 costs 9
+// and 25 costs 4, with the filter to the open items or without it.
 // Fifty is also the page the backfill uses and the one this walk halves
 // from, so nothing is ever asked for beyond it.
 func PageFor(total int) int {
@@ -751,13 +901,15 @@ func login(a *struct {
 	return a.Login
 }
 
-// tags are the identities one issue carries: the number, who opened it and
-// the state, whose date moves with it (the open row is the day's, the closed
-// row is stamped when it closed), so it never doubles a row.
+// tags are the identities one issue carries: the number and the state, whose
+// date moves with it (the open row is the day's, the closed row is stamped
+// when it closed), so it never doubles a row. Who opened it is a field: an
+// account renamed made an issue two rows while it was a tag (one in production
+// on 2026-12-14).
 func (is *issueNode) tags() map[string]string {
 	return map[string]string{
 		"number": strconv.Itoa(is.Number),
-		"state":  is.State, "author": actorLogin(is.Author),
+		"state":  is.State,
 	}
 }
 
@@ -796,6 +948,24 @@ func (is *issueNode) planning(fields map[string]any) {
 	fields["milestone_title"] = orNone(milestone)
 }
 
+// status writes an issue's status and its category on every row, so the
+// columns exist from the first one: the status's name and its category's key
+// (backlog, started, completed, not_planned and others GitHub may add),
+// noneTag for an issue without one, and statusUnavailable for both on a server
+// that has no issue statuses. Fields, never tags: a status moves, and a closed
+// issue's row keeps its date when it does.
+func (is *issueNode) status(fields map[string]any, unavailable bool) {
+	name, category := noneTag, noneTag
+	switch {
+	case unavailable:
+		name, category = statusUnavailable, statusUnavailable
+	case is.Status != nil:
+		name, category = orNone(is.Status.Name), orNone(is.Status.Category.Key)
+	}
+	fields["status"] = name
+	fields["status_category"] = category
+}
+
 // closedByPR is the number of the pull request that closed an issue, or 0.
 func closedByPR(is *issueNode) int {
 	if n := is.ClosedBy.Nodes; len(n) > 0 {
@@ -811,6 +981,13 @@ func actorLogin(a *actor) string {
 		return "(ghost)"
 	}
 	return appLogin(a.Login, a.Typename == "Bot")
+}
+
+// authorFields writes an actor as the field <role>_login, on every row with
+// the fallback the tag had, and its id as <role>_id where GitHub named one.
+func authorFields(fields map[string]any, role string, a *actor) {
+	fields[role+"_login"] = actorLogin(a)
+	withID(fields, role+"_id", accountID(a))
 }
 
 // threadTag renders a review thread's identity, with a fallback because the

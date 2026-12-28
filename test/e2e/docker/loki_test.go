@@ -5,13 +5,22 @@ package docker
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/jmrplens/ghchronicle/v2/internal/migrate"
+	"github.com/jmrplens/ghchronicle/v2/internal/sink"
 )
 
 // What a real Loki does with the event lines.
@@ -38,28 +47,56 @@ import (
 // should exist and no others. A new event rule adds a line here, and the
 // closure test below is what says so.
 var lokiKinds = map[string]string{
-	"gh_star":                   "star",
-	"gh_star_given":             "star_given",
-	"gh_fork":                   "fork",
-	"gh_release":                "release",
-	"gh_package_version":        "package",
-	"gh_pull_request":           "pull_request",
-	"gh_pull_request_review":    "review",
-	"gh_issue":                  "issue",
-	"gh_commit":                 "commit",
-	"gh_workflow_run":           "workflow_run",
-	"gh_repo_activity":          "repo_activity",
-	"gh_dependabot_alert_item":  "alert",
-	"gh_code_scanning_analysis": "code_scanning",
-	"gh_event":                  "event",
-	"gh_notification":           "notification",
-	"gh_discussion":             "discussion",
-	"gh_webhook_delivery":       "webhook",
-	"gh_job_log":                "job_log",
-	"gh_external_contribution":  "external_contribution",
-	"gh_deployment":             "deployment",
-	"gh_review_thread":          "review_thread",
-	"gh_ruleset_version":        "ruleset",
+	"gh_star":                       "star",
+	"gh_star_given":                 "star_given",
+	"gh_fork":                       "fork",
+	"gh_release_published":          "release",
+	"gh_tag":                        "tag",
+	"gh_package_version":            "package",
+	"gh_pull_request":               "pull_request",
+	"gh_pull_request_review":        "review",
+	"gh_issue":                      "issue",
+	"gh_commit":                     "commit",
+	"gh_workflow_run":               "workflow_run",
+	"gh_repo_activity":              "repo_activity",
+	"gh_dependabot_alert_item":      "alert",
+	"gh_code_scanning_analysis":     "code_scanning",
+	"gh_event":                      "event",
+	"gh_notification":               "notification",
+	"gh_discussion":                 "discussion",
+	"gh_webhook_delivery":           "webhook",
+	"gh_job_log":                    "job_log",
+	"gh_external_contribution":      "external_contribution",
+	"gh_deployment":                 "deployment",
+	"gh_review_thread":              "review_thread",
+	"gh_ruleset_version":            "ruleset",
+	"gh_rule_suite":                 "rule_suite",
+	"gh_repo_advisory":              "advisory",
+	"gh_advisory_reported":          "advisory_reported",
+	"gh_advisory_fix":               "advisory_fix",
+	"gh_secret_scanning_alert_item": "secret_alert",
+	"gh_org_installation":           "app_installed",
+}
+
+// TestLokiKindsAreTheSinksStreams is the closure test: the list above, written
+// out by hand, is the sink's selection, measurement for measurement and stream
+// for stream. Without it a measurement given an event rule was simply not
+// asked for here, and "nothing else did" below failed naming the stream the
+// store held, the way secret_alert and app_installed did in 2.12.0.
+func TestLokiKindsAreTheSinksStreams(t *testing.T) {
+	streams := sink.LokiStreams()
+	for m, s := range streams {
+		if kind, ok := lokiKinds[m]; !ok {
+			t.Errorf("lokiKinds lacks %s, which the sink sends to the stream %q", m, s.Kind)
+		} else if kind != s.Kind {
+			t.Errorf("lokiKinds sends %s to %q, the sink to %q", m, kind, s.Kind)
+		}
+	}
+	for m, kind := range lokiKinds {
+		if _, ok := streams[m]; !ok {
+			t.Errorf("lokiKinds names %s (%q), which the sink sends nowhere", m, kind)
+		}
+	}
 }
 
 func TestLokiKeepsTheNanosecondTheEventHappened(t *testing.T) {
@@ -73,7 +110,7 @@ func TestLokiKeepsTheNanosecondTheEventHappened(t *testing.T) {
 		// in logfmt so the same line is queryable without a second copy.
 		for _, want := range []string{
 			"alice starred octocat/hello-world",
-			`user="alice"`, `repo="hello-world"`, "starred=1",
+			`stargazer="alice"`, `repo="hello-world"`, "starred=1",
 		} {
 			if !strings.Contains(entry, want) {
 				t.Errorf("the line does not carry %q:\n%s", want, entry)
@@ -82,7 +119,7 @@ func TestLokiKeepsTheNanosecondTheEventHappened(t *testing.T) {
 	})
 
 	t.Run("a workflow run", func(t *testing.T) {
-		entry := lokiAwaitOne(ctx, t, s, "workflow_run", runFinishedAt)
+		entry := lokiAwaitOne(ctx, t, s, "workflow_run", runFinishedAt())
 		if !strings.Contains(entry, "duration_seconds=220") {
 			t.Errorf("the line does not carry the duration:\n%s", entry)
 		}
@@ -106,15 +143,19 @@ func TestLokiKeepsTheNanosecondTheEventHappened(t *testing.T) {
 	// stays true when the sink additionally writes it at the moment of the
 	// sweep, and it stays true on a stack an earlier run already filled, which
 	// `make e2e-docker-up` and a second `go test` produce. A dated stream must
-	// hold nothing at all from the moment this sweep began.
+	// hold nothing at all from the instant this sweep dated itself by.
 	t.Run("nothing dated was restamped with the sweep's clock", func(t *testing.T) {
-		for _, kind := range []string{"star", "workflow_run", "traffic"} {
-			reads, err := lokiRange(ctx, s, kind, sweep.Started, time.Now().UTC().Add(time.Minute))
+		// release joined these when its line moved from gh_release, stamped at
+		// the sweep, to the publication: before that, this is exactly what
+		// its stream held.
+		requireTheSuiteDay(t, "the instant entries are looked for from")
+		for _, kind := range []string{"star", "workflow_run", "traffic", "release"} {
+			reads, err := lokiRange(ctx, s, kind, sweep.Now, time.Now().UTC().Add(time.Minute))
 			if err != nil {
 				t.Fatalf("%s: %v", kind, err)
 			}
 			for _, r := range reads {
-				t.Errorf("the %s stream holds an entry stamped %s, inside the sweep that collected it: %s",
+				t.Errorf("the %s stream holds an entry stamped %s, not before the instant of the sweep that collected it: %s",
 					kind, r.at.Format(time.RFC3339Nano), r.line)
 			}
 		}
@@ -164,6 +205,92 @@ func TestLokiHoldsTheEventsAndNothingElse(t *testing.T) {
 			t.Errorf("the sink held entries back:\n%s", tail(sweep.Log))
 		}
 	})
+}
+
+// TestLokiIsNotThrottledByTheHostsDisk keeps the suite's Loki from answering
+// by how full the machine's disk is. Loki's write-ahead log refuses every push
+// once the filesystem under it passes wal.disk_full_threshold, 90% by default,
+// and that filesystem is the host's. On 2026-09-29 the suite passed at 02:40
+// UTC and failed at 05:10 and 05:25 with nothing changed but the host's disk,
+// which had reached 90.2%: every Loki test timed out on an empty store and the
+// Elasticsearch suite failed on the Loki sink's "sink write failed". Either the
+// log is off, which config/loki.yaml does because nothing here outlives the
+// run, or its threshold is zero, which is Loki's word for never.
+//
+// It reads the file rather than the stack, so it needs no containers.
+func TestLokiIsNotThrottledByTheHostsDisk(t *testing.T) {
+	t.Parallel()
+	body, err := os.ReadFile(filepath.Join("config", "loki.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Ingester struct {
+			WAL struct {
+				Enabled   *bool    `yaml:"enabled"`
+				Threshold *float64 `yaml:"disk_full_threshold"`
+			} `yaml:"wal"`
+		} `yaml:"ingester"`
+	}
+	if err = yaml.Unmarshal(body, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	wal := cfg.Ingester.WAL
+	off := wal.Enabled != nil && !*wal.Enabled
+	unthrottled := wal.Threshold != nil && *wal.Threshold == 0
+	if !off && !unthrottled {
+		t.Error("config/loki.yaml leaves Loki's write-ahead log on with its disk threshold: " +
+			"on a host whose disk is past it, every push is refused with \"Ingester is shutting down\"; " +
+			"set ingester.wal.enabled to false, or ingester.wal.disk_full_threshold to 0")
+	}
+}
+
+// TestTheHarnessRefusesALokiThatTakesNoWrite is the other half of that guard:
+// whatever the next reason a Loki takes no write, the stack does not start on
+// it. The answers are the ones Loki 3.7.7 gave with the log throttled: /ready
+// said ready, and the push was a 500.
+func TestTheHarnessRefusesALokiThatTakesNoWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{
+			name: "a throttled ingester", status: http.StatusInternalServerError,
+			body: "rpc error: code = Unknown desc = Ingester is shutting down\n",
+			want: "Ingester is shutting down",
+		},
+		{name: "a loki that takes the write", status: http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pushed := 0
+			loki := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/ready":
+					_, _ = io.WriteString(w, "ready\n")
+				case "/loki/api/v1/push":
+					pushed++
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer loki.Close()
+			err := lokiReady(t.Context(), strings.TrimPrefix(loki.URL, "http://"))
+			if pushed != 1 {
+				t.Errorf("the probe pushed %d times, want once: /ready is not the question", pushed)
+			}
+			switch {
+			case tc.want == "" && err != nil:
+				t.Errorf("a Loki that took the write was refused: %v", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Errorf("err = %v, want Loki's own reason, %q", err, tc.want)
+			}
+		})
+	}
 }
 
 // ── Reading Loki back ───────────────────────────────────────────────────────
@@ -311,9 +438,12 @@ func lokiAwaitKinds(ctx context.Context, t *testing.T, s *Stack, want map[string
 // lokiStamps is the moments the oracle says one measurement's points carry.
 func lokiStamps(t *testing.T, sweep *pushSweep, measurement string) []time.Time {
 	t.Helper()
+	// The stamps are the file's, and the file is handed each run and job at
+	// an instant of its own inside its second, while Loki, which keys a line
+	// by its text, is handed every item at the second GitHub gave it.
 	var out []time.Time
 	for _, p := range pushPointsByMeasurement(t, sweep)[measurement] {
-		out = append(out, lokiWhen(t, p.Time))
+		out = append(out, lokiWhen(t, atItsSecond(p).Time))
 	}
 	slices.SortFunc(out, func(a, b time.Time) int { return a.Compare(b) })
 	return out
@@ -335,4 +465,21 @@ func lokiReadable(stamps []time.Time) []string {
 		out = append(out, at.Format(time.RFC3339Nano))
 	}
 	return out
+}
+
+// atItsSecond is a point of the file as a sink that is not moved receives it:
+// Telegraf, whose state file has no record of the move, and Loki and raw
+// OTLP, which are not behind sink.Settle. The file is moved from the start, so
+// a run or a job is in it at an instant of its own inside the second GitHub
+// gave it, and those sinks get that second.
+func atItsSecond(p sqlStoresPoint) sqlStoresPoint {
+	for _, m := range migrate.Registry {
+		if m.Kind != migrate.Instant || m.Measurement != p.Measurement {
+			continue
+		}
+		if at, err := time.Parse(time.RFC3339Nano, p.Time); err == nil {
+			p.Time = at.UTC().Truncate(time.Second).Format(time.RFC3339Nano)
+		}
+	}
+	return p
 }

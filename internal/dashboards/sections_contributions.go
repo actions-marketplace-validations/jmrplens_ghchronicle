@@ -5,6 +5,14 @@ import (
 	"strings"
 )
 
+// The column and series titles a panel here shares with its Elasticsearch,
+// Graphite and Prometheus twins, which have to spell them alike or the twin
+// arrives beside an empty column or a legend nothing overrides.
+const (
+	contributionsAllCommits = "All commits"
+	contributionsLastYear   = "Last year"
+)
+
 // ── Contributions ───────────────────────────────────────────────────────────
 
 // contributions is the profile's own account of the work, and then the split
@@ -46,18 +54,6 @@ func contributionTotals(b *builder) []Panel {
 		` SUM(owner_commits) AS "Own commits" FROM gh_commits_week` +
 		" WHERE $__timeFilter(time) AND " + RF + " GROUP BY 1 ORDER BY 1"
 
-	// The punch card is a whole-life snapshot per repository, rewritten every
-	// sweep, so summing the range counted every commit once per sweep. One row
-	// per repository and bucket, newest first, and then the sum.
-	punchSQL := func(node, name, order string) string {
-		return fmt.Sprintf(`SELECT %s AS "%s", SUM(commits) AS "Commits" FROM (`+
-			"SELECT %s, commits, ROW_NUMBER() OVER (PARTITION BY repo, %s"+
-			" ORDER BY time DESC) AS rn FROM gh_commit_punchcard"+
-			" WHERE $__timeFilter(time) AND %s) x WHERE rn = 1 GROUP BY 1 ORDER BY %s",
-			node, name, node, node, RF, order)
-	}
-	byHour := punchSQL("hour", "Hour", "1")
-	byDay := punchSQL("weekday", "Weekday", "2 DESC")
 	// The short name is what this column shows, deliberately: it is the one
 	// table that lists third-party repositories beside your own, and on a
 	// phone an `owner/` prefix was all that fit. It used to strip the owner
@@ -72,9 +68,9 @@ func contributionTotals(b *builder) []Panel {
 	// name, so the window partitions by `full_name`: the newest row is picked
 	// per repository and not per name.
 	byRepo := `SELECT repo AS "Repository", commits AS "Commits", url AS "Link" FROM (` +
-		"SELECT repo, commits, url, ROW_NUMBER() OVER (PARTITION BY full_name ORDER BY time DESC) AS rn" +
+		"SELECT repo, full_name, commits, url, ROW_NUMBER() OVER (PARTITION BY full_name ORDER BY time DESC) AS rn" +
 		" FROM gh_contribution_repo WHERE $__timeFilter(time) AND kind = 'commits') x WHERE rn = 1" +
-		" ORDER BY 2 DESC LIMIT 25"
+		" ORDER BY 2 DESC, full_name LIMIT 25"
 	totals := `SELECT commits AS "Commits", pull_requests AS "Pull requests",` +
 		` reviews AS "Reviews", issues AS "Issues", repositories AS "New repositories",` +
 		` restricted AS "Private" FROM gh_contributions_total` +
@@ -96,9 +92,6 @@ func contributionTotals(b *builder) []Panel {
 		{"issues", "Issues"},
 		{"repositories", "New repos"},
 	}
-	punchcardWhy := "The exporter skips `gh_commit_punchcard`: on an account with eighteen " +
-		"repositories it is 1,217 series, four fifths of the whole exporter, for " +
-		"a distribution GitHub serves as one snapshot."
 	// Named, or the transposed table's header reads "Field" and "1". The
 	// first field of the frame is a number, so Grafana labels the one value
 	// column with its row index and displays it "Last year 1"; the organize
@@ -106,33 +99,24 @@ func contributionTotals(b *builder) []Panel {
 	// first, so the rename holds for all of them.
 	transpose := []any{
 		map[string]any{"id": "transpose", "options": map[string]any{
-			"firstFieldName": "Metric", "restFieldsName": "Last year",
+			"firstFieldName": "Metric", "restFieldsName": contributionsLastYear,
 		}},
-		organize(map[string]string{"Last year 1": "Last year"}, nil, nil),
+		organize(map[string]string{contributionsLastYear + " 1": contributionsLastYear}, nil),
 	}
 	weekPath := func(field string) string { return rp("gh_commits_week", field) }
 
-	// The punch card is a whole-life snapshot per repository that only grows,
-	// so the newest value is the largest and a max over the range reads it;
-	// the repositories are then added together.
-	punch := func(node, name string) (gr []Target, grtf []any, es []Target, estf []any) {
-		gr, grtf = gTbl(fmt.Sprintf(`sortByName(groupByNode(keepLastValue(%s), %d, "sum"))`,
-			rp("gh_commit_punchcard", "commits"), gn("gh_commit_punchcard", node)),
-			name, []col{{"lastNotNull", "Commits"}})
-		es, estf = esTbl("gh_commit_punchcard",
-			[]any{b.tm(node, 24, "_term", "asc"), b.tm("repo", 500)}, []any{b.mMax("commits")},
-			[]named{
-				{node + ".keyword", name},
-				{"repo.keyword", "Repository"},
-				{"commits", "Commits"},
-			}, []string{ESF},
-			groupSum(name, "Commits", name, "Commits")...)
-		return gr, grtf, es, estf
+	promTotals, totalRename, _ := perFieldRow("github_contributions_total_", "user", totalCols)
+	// A series per field, each under the name the other stores' transposed
+	// table gives its row and in their order, and the two columns under their
+	// headings. Named by the path's last node, the rows read pull_requests
+	// and restricted under "Field" and "Value", in the order the glob
+	// expanded them, which is the alphabet's.
+	totalRows := make([]string, len(totalCols))
+	for i, c := range totalCols {
+		totalRows[i] = fmt.Sprintf("alias(%s, %q)", gp("gh_contributions_total", c.From), c.To)
 	}
-
-	promTotals, totalRename, totalFields := perFieldRow("github_contributions_total_", "user", totalCols)
-	totalsGR, totalsGRtf := gTbl(rowsOf(gp("gh_contributions_total",
-		"{"+strings.Join(totalFields, ",")+"}"), 3), "Field", []col{{"lastNotNull", "Value"}})
+	totalsGR, totalsGRtf := gTbl("group("+strings.Join(totalRows, ", ")+")",
+		"Metric", []col{{"lastNotNull", contributionsLastYear}})
 	totalsES, totalsEStf := b.esRaw("gh_contributions_total", 1, totalCols, nil)
 
 	// Grouped by the full name in these three, where the SQL twin shows the
@@ -152,14 +136,13 @@ func contributionTotals(b *builder) []Panel {
 		[]named{{panelFullNameField, "Repository"}, {"url.keyword", "Link"}, {"commits", "Commits"}},
 		[]string{"kind:commits"})
 
-	hourGR, hourGRtf, hourES, hourEStf := punch("hour", "Hour")
-	dayGR, dayGRtf, dayES, dayEStf := punch("weekday", "Weekday")
+	hourCard, dayCard := punchCards(b)
 
 	promYears, yearRename, yearFields := perFieldRow("github_contribution_year_", "year", yearCols)
 	yearRename["year"] = "Year"
 	yearGR, yearGRtf := gTbl(rowsOf(gp("gh_contribution_year", "contributions"),
 		gn("gh_contribution_year", "year")), "Year", []col{{"lastNotNull", "Contributions"}})
-	yearES, yearEStf := esTbl("gh_contribution_year", []any{b.tm("year", 50, "_term")},
+	yearES, yearEStf := esTbl("gh_contribution_year", []any{b.tm("year", 50, "_key")},
 		[]any{b.mNewest(yearFields...)},
 		append([]named{{"year.keyword", "Year"}}, yearCols...), nil)
 
@@ -173,7 +156,9 @@ func contributionTotals(b *builder) []Panel {
 				"as it moves: it falls when a busy week ages out of the window.",
 			Opts:     Opts{"bars": true, "fill": 60, "legend": "hidden"},
 			PromOpts: Opts{"bars": false, "legend": "bottom"},
-			GR: []Target{grq(fmt.Sprintf(`alias(%s, "Contributions")`,
+			// A day each, as the SQL's rows are, rather than a point per
+			// storage step with nothing in all but one of them.
+			GR: []Target{grq(fmt.Sprintf(`alias(summarize(%s, "1d", "sum"), "Contributions")`,
 				gp("gh_contribution_day", "contributions")))},
 			ES: []Target{esq("gh_contribution_day", []any{b.mSum("contributions")},
 				[]any{b.dh()}, "A", nil, "Contributions")},
@@ -182,21 +167,30 @@ func contributionTotals(b *builder) []Panel {
 		contributionMix(b),
 		panel("timeseries", "Commits per week", box{W: 12, H: 7, X: 0, Y: 12}, []Target{sqlTS(weekly)}, &P{
 			Prom: []Target{promq(fmt.Sprintf("sum(increase(github_commits_total{%s}[7d]))", PF),
-				legend("All commits"), step("7d"))},
+				legend(contributionsAllCommits), step("7d"))},
 			PromDesc: sinceStart,
 			Desc: "One bar per week, at the Sunday the week starts on, which is how GitHub " +
 				"serves it and how the rows are stamped.",
 			Opts: Opts{"bars": true},
+			// A day each, which keeps every week at its own Sunday, and the
+			// days between them dropped, so that a bar is as wide as a week
+			// is apart as the SQL stores' rows are. Summarized by seven days,
+			// graphite-web counts the buckets from the epoch, a Thursday
+			// (render/functions.py, summarize without alignToFrom), and every
+			// bar stood three days early: measured on the 2.6.2 review, 2, 0,
+			// 3, 6 and 2 commits at the Thursdays 08-27 to 09-24, and the
+			// first of them before a thirty-day range began and not drawn.
 			GR: []Target{
-				grq(fmt.Sprintf(`alias(summarize(sumSeries(%s), "7d", "sum"), "All commits")`,
-					weekPath("commits")), "A"),
-				grq(fmt.Sprintf(`alias(summarize(sumSeries(%s), "7d", "sum"), "Own commits")`,
+				grq(fmt.Sprintf(`alias(summarize(sumSeries(%s), "1d", "sum"), %q)`,
+					weekPath("commits"), contributionsAllCommits), "A"),
+				grq(fmt.Sprintf(`alias(summarize(sumSeries(%s), "1d", "sum"), "Own commits")`,
 					weekPath("owner_commits")), "B"),
 			},
+			GRTF: []any{keepsAnyValue(contributionsAllCommits, "Own commits")},
 			ES: []Target{
-				esq("gh_commits_week", []any{b.mSum("commits")}, []any{b.dh("7d")}, "A",
-					[]string{ESF}, "All commits"),
-				esq("gh_commits_week", []any{b.mSum("owner_commits")}, []any{b.dh("7d")}, "B",
+				esq("gh_commits_week", []any{b.mSum("commits")}, []any{b.sundayWeeks()}, "A",
+					[]string{ESF}, contributionsAllCommits),
+				esq("gh_commits_week", []any{b.mSum("owner_commits")}, []any{b.sundayWeeks()}, "B",
 					[]string{ESF}, "Own commits"),
 			},
 		}),
@@ -205,32 +199,17 @@ func contributionTotals(b *builder) []Panel {
 				"under the contribution calendar.",
 			Prom:   promTotals,
 			SQLTF:  transpose,
-			PromTF: append(merged(totalRename, []string{"user"}, nil), transpose...),
+			PromTF: append(merged(totalRename, []string{"user"}), transpose...),
 			// One series per field, so the rows Graphite produces are the
 			// transposed table the other stores arrive at.
 			GR: totalsGR, GRTF: totalsGRtf,
 			ES: totalsES, ESTF: append(totalsEStf, transpose...),
 		}),
-		panel("barchart", "Commits by hour of day", box{W: 12, H: 7, X: 0, Y: 19}, []Target{sqlT(byHour)}, &P{
-			PromNote: cannot("commits by hour of the day, over the whole life of each "+
-				"repository.", punchcardWhy),
-			// Every other hour labeled: twenty four labels at phone width ran
-			// together as one string of digits.
-			Opts: Opts{"horizontal": false, "tick_spacing": 100},
-			Desc: "The whole life of each repository, not the selected range: GitHub serves " +
-				"this distribution as a single snapshot.",
-			GR: hourGR, GRTF: hourGRtf,
-			ES: hourES, ESTF: hourEStf,
-		}),
-		panel("barchart", "Commits by weekday", box{W: 6, H: 7, X: 12, Y: 19}, []Target{sqlT(byDay)}, &P{
-			PromNote: cannot("commits by weekday, over the whole life of each repository.",
-				punchcardWhy),
-			GR: dayGR, GRTF: dayGRtf,
-			ES: dayES, ESTF: dayEStf,
-		}),
+		hourCard,
+		dayCard,
 		panel("table", "Commits by repository", box{W: 6, H: 7, X: 18, Y: 19}, []Target{sqlT(byRepo)}, &P{
 			Prom:      []Target{promTbl(`topk(25, sum by (full_name) (github_contribution_repo_commits{kind="commits"}))`)},
-			PromTF:    []any{organize(map[string]string{"full_name": "Repository", "Value": "Commits"}, nil, nil)},
+			PromTF:    []any{organize(map[string]string{"full_name": "Repository", "Value": "Commits"}, nil)},
 			Opts:      Opts{"sort": "Commits"},
 			Overrides: []any{barCell("Commits", "short", 120), linkOn("Repository")},
 			Desc: "Commits this account made in each repository over the last year, as the " +
@@ -248,15 +227,21 @@ func contributionTotals(b *builder) []Panel {
 			PromDesc: "Named in full here, for the reason Graphite gives: the label summed " +
 				"by is the label shown.",
 		}),
+		// A past year is one row, rewritten in place; the year in progress
+		// is a row a day, stamped at the start of each UTC day and marked
+		// partial, so each year is read as its newest row. Drawn as written,
+		// 2026 was sixty rows in production on 2026-11-17, one per day the
+		// history family had run.
 		panel("table", "Contributions by year", box{W: 24, H: 8, X: 0, Y: 26}, []Target{sqlT(
 			`SELECT year AS "Year", contributions AS "Contributions",` +
 				` commits AS "Commits", pull_requests AS "Pull requests",` +
-				` reviews AS "Reviews", issues AS "Issues", repositories AS "New repos"` +
-				" FROM gh_contribution_year WHERE " + wholeHistory +
+				` reviews AS "Reviews", issues AS "Issues", repositories AS "New repos" FROM (` +
+				"SELECT *, ROW_NUMBER() OVER (PARTITION BY year ORDER BY time DESC) AS rn" +
+				" FROM gh_contribution_year WHERE " + wholeHistory + ") x WHERE rn = 1" +
 				" ORDER BY year DESC",
 		)}, &P{
 			Prom:      promYears,
-			PromTF:    merged(yearRename, nil, nil),
+			PromTF:    merged(yearRename, nil),
 			Opts:      Opts{"sort": "Year"},
 			Desc:      yearsDesc,
 			Overrides: []any{width("Year", 100), barCell("Contributions", "short", 150)},
@@ -266,12 +251,123 @@ func contributionTotals(b *builder) []Panel {
 	}
 }
 
+// punchCards is the two charts of the punch card: commits by hour of day and
+// by weekday, over the whole life of each repository.
+func punchCards(b *builder) (hour, day Panel) {
+	// The punch card is a whole-life snapshot per repository, rewritten every
+	// sweep, so summing the range counted every commit once per sweep. It is
+	// also a grid, a row per weekday and hour, and one read stamps every cell
+	// of it with the same instant. So the snapshot is every row at the
+	// repository's newest time, and the panel adds all of them up by hour or
+	// by weekday. The newest row per repository and hour kept one of the
+	// weekdays that tie on that time, and per repository and weekday one of
+	// the hours: through Grafana on the end-to-end fixture, Monday read 3 in
+	// both SQL stores where its two cells held 3 and 5. The newest row per
+	// cell would add the cells up, but would keep a cell that the newest grid
+	// no longer has, which a rewritten history can empty.
+	punchSQL := func(node, name, order string) string {
+		return fmt.Sprintf(`SELECT %s AS "%s", SUM(commits) AS "Commits" FROM (`+
+			"SELECT time, %s, commits, MAX(time) OVER (PARTITION BY full_name) AS newest"+
+			" FROM gh_commit_punchcard WHERE $__timeFilter(time) AND %s) x"+
+			" WHERE time = newest GROUP BY 1 ORDER BY %s",
+			node, name, node, RF, order)
+	}
+	byHour := punchSQL("hour", "Hour", "1")
+	byDay := punchSQL("weekday", "Weekday", "2 DESC, 1")
+
+	punchcardWhy := "The exporter skips `gh_commit_punchcard`: on an account with eighteen " +
+		"repositories it is 1,217 series, four fifths of the whole exporter, for " +
+		"a distribution GitHub serves as one snapshot."
+
+	// The Elasticsearch twin of punchSQL: each repository's newest grid, its
+	// cells summed per hour or weekday inside that one timestamp, and then
+	// the repositories added together. A max stood inside the timestamp
+	// before, which read the largest cell where the panel wants all of them:
+	// Monday read 5 on the same fixture. The bucket per repository comes
+	// first because the newest grid is a repository's, so the rows arrive in
+	// repository order and are sorted by the hour or the weekday after they
+	// are added up, as the bucket per hour first used to order them.
+	//
+	// Graphite cannot find a repository's newest grid: each cell is a series
+	// of its own, and keepLastValue carries a cell to the end of the range
+	// after the newest grid has dropped it, which GRDesc below says.
+	punch := func(node, name string) (gr []Target, grtf []any, es []Target, estf []any) {
+		gr, grtf = gTbl(fmt.Sprintf(`sortByName(groupByNode(keepLastValue(%s), %d, "sum"))`,
+			rp("gh_commit_punchcard", "commits"), gn("gh_commit_punchcard", node)),
+			name, []col{{"lastNotNull", "Commits"}})
+		es, estf = esTbl("gh_commit_punchcard",
+			[]any{b.tm("full_name", 500), b.newestDoc(), b.tm(node, 24, "_key", "asc")},
+			[]any{b.mSum("commits")},
+			[]named{
+				{node + ".keyword", name},
+				{"commits", "Commits"},
+			}, []string{ESF},
+			append(groupSum(name, "Commits", name, "Commits"), sortAsc(name))...)
+		return gr, grtf, es, estf
+	}
+	punchGRDesc := "Graphite keeps each cell of the grid as a series of its own, so a cell " +
+		"a rewritten history emptied keeps its last count here, where the SQL and " +
+		"Elasticsearch twins read only each repository's newest grid."
+
+	hourGR, hourGRtf, hourES, hourEStf := punch("hour", "Hour")
+	dayGR, dayGRtf, dayES, dayEStf := punch("weekday", "Weekday")
+
+	hour = panel("barchart", "Commits by hour of day", box{W: 12, H: 7, X: 0, Y: 19}, []Target{sqlT(byHour)}, &P{
+		PromNote: cannot("commits by hour of the day, over the whole life of each "+
+			"repository.", punchcardWhy),
+		// Every other hour labeled: twenty four labels at phone width ran
+		// together as one string of digits.
+		Opts: Opts{"horizontal": false, "tick_spacing": 100},
+		Desc: "The whole life of each repository, not the selected range: GitHub serves " +
+			"this distribution as a single snapshot.",
+		GR: hourGR, GRTF: hourGRtf, GRDesc: punchGRDesc,
+		ES: hourES, ESTF: hourEStf,
+	})
+	day = panel("barchart", "Commits by weekday", box{W: 6, H: 7, X: 12, Y: 19}, []Target{sqlT(byDay)}, &P{
+		PromNote: cannot("commits by weekday, over the whole life of each repository.",
+			punchcardWhy),
+		GR: dayGR, GRTF: dayGRtf, GRDesc: punchGRDesc,
+		ES: dayES, ESTF: dayEStf,
+	})
+	return hour, day
+}
+
 // yearsDesc is the Contributions by year panel's own prose, kept out of the
 // function that builds the section only for its size.
 const yearsDesc = "Every year, backfilled at one GraphQL point per year, reaching back to " +
 	"the day the account was created; the year in progress is here too, rewritten " +
 	"daily until it ends. A table rather than a chart because the past years sit " +
 	"outside any dashboard time range you would pick for the rest of the page."
+
+// dayRepoRead is gh_contribution_day_repo as "Commits the profile hides"
+// reads it: with both repo_private, the field 2.12.0 writes, and private, the
+// tag it replaced, whether or not the table has either. InfluxDB 3 and
+// PostgreSQL refuse a whole query that names a column the table lacks, and
+// the table holds repo_private only once 2.12.0 has written to it and private
+// only until -migrate -yes reshapes it (2.12.0/gh_contribution_day_repo/private),
+// while a store not reshaped yet holds days 2.12.0 has not read again with the
+// tag alone. The union by name is runsRead's, and PostgreSQL reads both
+// columns through to_jsonb of the row (pgDayRepoRead). Measured on
+// 2026-12-14 over a table with the tag alone, with the tag and the field on
+// some rows, and with the field alone: InfluxDB 3 Core 3.4.0 and 3.12.3 and
+// PostgreSQL 19.0 answered each with the sums of the rows as written, and
+// production's InfluxDB 3 (DataFusion 52.5.0), which holds the tag alone,
+// with the same four sums as the query on the tag.
+const dayRepoRead = "(SELECT * FROM gh_contribution_day_repo UNION ALL BY NAME" +
+	" SELECT CAST(NULL AS BOOLEAN) AS repo_private, CAST(NULL AS VARCHAR) AS private WHERE false)"
+
+// dayRepoPrivate is whether a row of dayRepoRead is of a private repository:
+// the field where the row has it, and the tag of a row written before it.
+const dayRepoPrivate = "COALESCE(repo_private, private = 'true')"
+
+// esDayRepoPrivate is the Lucene query for a document of
+// gh_contribution_day_repo whose repository was private ("true") or public
+// ("false"): the field where the document has it, and the tag of one written
+// before it, which a store not reshaped yet holds for every day 2.12.0 has
+// not read again.
+func esDayRepoPrivate(value string) string {
+	return "repo_private:" + value + ` OR (private.keyword:"` + value + `" AND NOT _exists_:repo_private)`
+}
 
 // commitsPerRepository is gh_contribution_day_repo: the green calendar split
 // per repository per day, and the only surface that sees the private and
@@ -287,32 +383,31 @@ const yearsDesc = "Every year, backfilled at one GraphQL point per year, reachin
 // with the same tags, in Elasticsearch too, which derives a document id from
 // the point's identity, so a plain date_bin plus SUM is exact and none of the
 // newest-row-per-series machinery above applies here. What would end that is a
-// tag changing value: a repository renamed, transferred or turned public
-// writes its whole window again under a second tag set, and both sets survive
-// at the same timestamps. The row carries no collection time to prefer the
-// newer set by, so that is a property of the measurement rather than something
-// a query can undo.
+// tag changing value: a repository renamed or transferred writes its whole
+// window again under a second name, and both survive at the same timestamps
+// until -migrate removes the old name's doubles.
+// Whether the repository is private is the field repo_private since 2.12.0,
+// so a repository turned public rewrites its days where they are.
 func commitsPerRepository(b *builder) []Panel {
 	dayRepo := "gh_contribution_day_repo"
 	// Named in full: these rows are third-party and private repositories as
 	// much as the account's own, and a bare name would stack two owners'
 	// repositories of the same name into one series.
 	perRepoDay := topSeries(dayRepo, "full_name", "commits", "commits", "commits > 0")
-	hidden := `SELECT CASE WHEN private = 'true' AND own = 'true' THEN 'Yours, private'` +
-		` WHEN private = 'true' THEN 'Somebody else''s, private'` +
+	hidden := `SELECT CASE WHEN ` + dayRepoPrivate + ` AND own = 'true' THEN 'Yours, private'` +
+		` WHEN ` + dayRepoPrivate + ` THEN 'Somebody else''s, private'` +
 		` WHEN own = 'true' THEN 'Yours, public'` +
 		` ELSE 'Somebody else''s, public' END AS "Where",` +
-		` SUM(commits) AS "Commits" FROM ` + dayRepo +
-		" WHERE $__timeFilter(time) GROUP BY 1 ORDER BY 2 DESC"
+		` SUM(commits) AS "Commits" FROM ` + dayRepoRead + " AS " + dayRepo +
+		" WHERE $__timeFilter(time) GROUP BY 1 ORDER BY 2 DESC, 1"
 
 	why := "The exporter skips `gh_contribution_day_repo` for the reason it skips " +
 		"`gh_contribution_day`: it is history with no current value, and counting it would " +
 		"mint a series per repository per day. There is no such metric to look for."
-	cap100 := "GraphQL caps the daily breakdown at a hundred repositories per window " +
-		"and, inside each, a hundred distinct commit days returned newest first, so a " +
-		"busier repository loses its oldest days silently: " +
-		"`gh_contribution_repo.commits` minus `commits_dated` is exactly how many " +
-		"commits never got a date."
+	cap100 := "GraphQL lists at most a hundred repositories per window, which the " +
+		"collector splits the window around, and a hundred commit days of each at a " +
+		"time, which it pages, so `gh_contribution_repo.commits` minus `commits_dated` " +
+		"is what a failed page left undated, normally 0."
 
 	// Graphite names each bar from the path nodes it grouped by, so the label
 	// is the two tag values joined by a dot, `own` first.
@@ -322,9 +417,18 @@ func commitsPerRepository(b *builder) []Panel {
 	// One bucket, because a bar's label in Elasticsearch is a bucket's key and
 	// a second bucket is a second column rather than part of that label. So
 	// this store answers the half of the split the panel is named after, and
-	// says so in its own description.
-	hiddenES, hiddenEStf := esTbl(dayRepo, []any{b.tm("private", 2)}, []any{b.mSum("commits")},
-		[]named{{"private.keyword", "Private"}, {"commits", "Commits"}}, nil)
+	// says so in its own description. Each half is a query rather than a
+	// terms bucket on repo_private, whose keys come back as the numbers 1 and
+	// 0, and a query can read the tag of a document that lacks the field, as
+	// dayRepoPrivate does in the SQL stores. Measured on 2026-12-14 against
+	// Elasticsearch 9.5.7 through Grafana 13.3.2: an index holding the field
+	// alone, and one holding a document with the tag alone, one with both and
+	// one with the field alone, each summed as written; a query naming
+	// private where no document carries it matches nothing and fails nothing.
+	hiddenES, hiddenEStf := esTbl(dayRepo, []any{b.filters(
+		[2]string{esDayRepoPrivate("true"), "private"},
+		[2]string{esDayRepoPrivate("false"), "public"},
+	)}, []any{b.mSum("commits")}, []named{{esFilterColumn, "Where"}, {"commits", "Commits"}}, nil)
 
 	return []Panel{
 		panel("timeseries", "Commits by repository, dated", box{W: 16, H: 8, X: 0, Y: 34},
@@ -342,8 +446,9 @@ func commitsPerRepository(b *builder) []Panel {
 					"The repositories include the private and third-party ones, which " +
 					`"Commits by repository" lists too, undated and unflagged. ` + cap100 +
 					" " + bucketFollowsRange,
-				GR: []Target{grq(perBucket(gp(dayRepo, "commits"), gn(dayRepo, "full_name")))},
-				ES: []Target{b.esDaily(dayRepo, b.mSum("commits"), "full_name", "", nil, "")},
+				GR:     []Target{grq(grOther(topSeriesKept, perBucket(gp(dayRepo, "commits"), gn(dayRepo, "full_name"))))},
+				ES:     []Target{b.esDaily(dayRepo, b.mSum("commits"), "full_name", "", nil, "")},
+				ESDesc: esUnfolded(esDailyTerms, "repositories", "series"),
 			}),
 		panel("barchart", "Commits the profile hides", box{W: 8, H: 8, X: 16, Y: 34},
 			[]Target{sqlT(hidden)}, &P{
@@ -488,11 +593,11 @@ const calendarTickFormat = "time:D MMM"
 // among the days that had anything and not a function of the count.
 //
 // `gh_contribution_day.level` is not this, which is why it is not drawn here:
-// it is GitHub's GraphQL `contributionLevel`, a quartile computed against the
-// window the sweep that wrote the row asked for, and on the same 366 days it
-// disagreed with the profile's own picture on 33 of them, 8 of those in the
-// darkest green. It stays in the row as what GitHub said; the grid draws what
-// GitHub draws.
+// it is GraphQL's `contributionLevel` within the day's calendar year, a step
+// of the count whose thresholds GitHub sets over the range asked, and on
+// 2026-12-08 it disagreed with the profile's own picture on 6 of the trailing
+// year's 367 days and on 45 of the 365 of the 2025 view. It stays in the row
+// as what GitHub said; the grid draws what GitHub draws.
 const calendarLevel = "CASE WHEN contributions = 0 THEN 0" +
 	" WHEN contributions * 5 >= 3 * " + calendarMax + " THEN 4" +
 	" WHEN contributions * 5 >= 2 * " + calendarMax + " THEN 3" +
@@ -508,9 +613,10 @@ const calendarDesc = "The profile's green squares, as GitHub draws them: a colum
 	"starting on Sunday, a row per weekday with Monday, Wednesday and Friday named " +
 	"as the profile names them, and a cell shaded by that day's own count. The " +
 	"four greens are GitHub's dark theme over the gray of a day with nothing, and " +
-	"the bands are the fifths of the busiest day of the year, which is the rule the " +
-	"profile page itself draws by: applied to GitHub's own counts it reproduced all " +
-	"366 of its squares on 2026-09-14. The grid is the last year whatever range the " +
+	"the bands are the fifths of the busiest day of the year, which is close to the " +
+	"rule the profile page draws by and not the same: GitHub does not publish its " +
+	"thresholds, and applied to GitHub's own counts the fifths shaded 359 of the " +
+	"profile's 367 squares alike on 2026-12-08. The grid is the last year whatever range the " +
 	"dashboard is set to, because that is the only range this shape is legible at " +
 	"and the only one the profile has; the count itself, at any range, is the curve " +
 	"above. Three things the panel cannot copy from the page. The axis names the week " +
@@ -526,17 +632,44 @@ const calendarDesc = "The profile's green squares, as GitHub draws them: a colum
 	"a week."
 
 // contributionMix is the radar the profile draws, as four shares of one sum.
+//
+// It reads the newest snapshot of the range, as the Account group beside it
+// reads the same one, and over a range no sweep reached each bar says so as
+// that group's tiles do, in every store: the SQL stores join the newest row
+// to a row that is always there (alwaysARow), Prometheus reads the largest
+// series of each gauge or NaN (promNewest), Graphite keeps its series of
+// nulls with a fallback for a path never written (grNamed), and Elasticsearch
+// reads esNewest's bucket and makes a field of each part (esSumPerName) for
+// the arithmetic of the row. Each store read the newest reading alone before,
+// which such a range answers with nothing, and the last review of 2.6.4 found
+// the panel drawing "No data" there in four stores and four names with nothing
+// beside them in Graphite (Grafana 13.2.1, over 26 July to 25 August 2025 on
+// the containerised suite).
+//
+// The newest snapshot decides even when it holds none of the four, which is
+// no mix, and every bar reads "not read" beside a Contributions tile of 0.
+// The SQL stores used to skip such a row, and Graphite, whose share of a sum
+// of 0 is null, used to skip that null, so both drew the mix of an older
+// snapshot in the range while Prometheus and Elasticsearch, which divide the
+// newest one, drew no share (the review of the 2.6.4 details, a reading of 0
+// written after the suite's own). So the SQL divides by NULLIF rather than
+// filtering the row out, and Graphite's bars take the last value of the
+// series rather than the last one that is not null: keepLastValue carries the
+// newest reading to the end of the range, where only a range no sweep
+// reached or a sum of 0 leaves a null. graphite-web averages the points it
+// consolidates into one, skipping nulls, so where a panel is too narrow for
+// the range's hourly points the one point that holds both the last share and
+// the null after it still reads the share, until the next point.
 func contributionMix(b *builder) Panel {
 	// The four kinds of contribution as shares of their sum, the mix
 	// GitHub draws as a radar on the profile. Computed here, so every store
 	// hands the panel a percentage and the panel needs no arithmetic.
 	mixOf := func(field string) string {
-		return fmt.Sprintf("100.0 * %s / %s", field, mixTotal)
+		return fmt.Sprintf("100.0 * %s / NULLIF(%s, 0)", field, mixTotal)
 	}
 	mix := `SELECT ` + mixOf("commits") + ` AS "Commits", ` + mixOf("pull_requests") +
 		` AS "Pull requests", ` + mixOf("issues") + ` AS "Issues", ` + mixOf("reviews") +
-		` AS "Code review" FROM gh_contributions_total WHERE $__timeFilter(time)` +
-		" AND " + mixTotal + " > 0 ORDER BY time DESC LIMIT 1"
+		` AS "Code review" FROM gh_contributions_total` + overviewNewestRow
 	// Graphite: each of the four fields as a percentage of the four summed,
 	// the newest value of each.
 	mixPath := gp("gh_contributions_total", "{commits,pull_requests,issues,reviews}")
@@ -545,29 +678,43 @@ func contributionMix(b *builder) Panel {
 		mixGR[i] = grNamed(ref(i), part.To, fmt.Sprintf("asPercent(keepLastValue(%s), sumSeries(keepLastValue(%s)))",
 			gp("gh_contributions_total", part.From), mixPath))
 	}
-	mixProm := make([]Target, len(mixParts))
+	// Each gauge is read as promNewest reads one, the largest of its series,
+	// which is what lets the division stand beside `or`: a quotient of plain
+	// selectors keeps their labels.
+	newest := func(field string) string { return "max(github_contributions_total_" + field + ")" }
+	whole := make([]string, len(mixParts))
 	for i, part := range mixParts {
-		mixProm[i] = promNamed(ref(i), part.To, fmt.Sprintf(
-			"100 * github_contributions_total_%s / (github_contributions_total_commits"+
-				" + github_contributions_total_pull_requests + github_contributions_total_issues"+
-				" + github_contributions_total_reviews)", part.From,
-		))
+		whole[i] = newest(part.From)
+	}
+	mixProm := make([]Target, len(mixParts))
+	overrides := make([]any, len(mixParts))
+	for i, part := range mixParts {
+		mixProm[i] = promAggregated(ref(i), part.To, fmt.Sprintf("100 * %s / (%s)",
+			newest(part.From), strings.Join(whole, " + ")))
+		overrides[i] = noValueOf(part.To, notRead)
 	}
 	// Elasticsearch hands back the four counts of the newest document, and
 	// the percentages are the panel's own arithmetic: the sum of the row,
-	// then each count over it, then the counts and the sum dropped.
-	mixES, mixEStf := esTbl("gh_contributions_total", []any{b.one()},
-		[]any{b.mNewest(fieldsOf(mixParts)...)}, mixParts, nil)
-	mixEStf = append(mixEStf, mixShares()...)
-	return panel("bargauge", "Contribution mix (last year)", box{W: 14, H: 5, X: 10, Y: 7}, []Target{sqlT(mix)}, &P{
-		Desc: "The four kinds of contribution as shares of their sum over the last " +
-			"year, the mix the profile draws as a radar: commits, pull requests, " +
-			"issues and code review. The percentages are computed from the totals " +
-			"beside this, and the four add up to a hundred.",
-		Prom: mixProm,
-		GR:   mixGR,
-		ES:   mixES, ESTF: mixEStf, ESOpts: Opts{"unit": "percentunit", "maxv": 1.0},
-	})
+	// then each count over it, then the counts and the sum dropped. The row
+	// is esSumPerName's, since esNewest answers a series per count.
+	mixES, mixEStf := b.esNewest("gh_contributions_total", mixParts,
+		append(esSumPerName(), mixShares()...)...)
+	return panel("bargauge", "Contribution mix (last year)", box{W: 14, H: 5, X: 10, Y: 7},
+		[]Target{sqlT(alwaysARow(mix))}, &P{
+			Desc: "The four kinds of contribution as shares of their sum over the last " +
+				"year, the mix the profile draws as a radar: commits, pull requests, " +
+				"issues and code review. The percentages are computed from the totals " +
+				"beside this, and the four add up to a hundred. The bars read the newest " +
+				"snapshot of the range, the one the Contributions tile of Account reads, " +
+				"and each reads \"not read\" over a range no sweep reached, as that tile " +
+				"does, and when that snapshot holds none of the four, which is no mix to " +
+				"draw, even where an older one in the range had some.",
+			Prom:   mixProm,
+			GR:     mixGR,
+			GROpts: Opts{"calc": "last"},
+			ES:     mixES, ESTF: mixEStf, ESOpts: Opts{"unit": "percentunit", "maxv": 1.0},
+			Overrides: overrides,
+		})
 }
 
 // sundayWeek bins a time to the Sunday that starts its week. date_bin aligns

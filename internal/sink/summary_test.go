@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"io/fs"
 	"maps"
+	"math"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -118,7 +119,7 @@ func TestAMeanIsOverTheItemsThatCarriedTheField(t *testing.T) {
 			name:        "dependabot alerts",
 			measurement: "gh_dependabot_alert_item",
 			reduced:     "gh_dependabot_alerts",
-			tags:        map[string]string{"repo": "a", "severity": "high"},
+			tags:        map[string]string{"repo": "a"},
 			items: []map[string]any{
 				{"alerts": 1, "alert_state": "fixed", "cvss": 7.5, "seconds_to_resolve": 100},
 				{"alerts": 1, "alert_state": "fixed", "cvss_v4": 8.7, "seconds_to_resolve": 300},
@@ -301,6 +302,232 @@ func TestSummarizeKeepsTheNewestSnapshot(t *testing.T) {
 	}
 }
 
+// TestAPointReadTwiceIsOneRow holds every rule kind to what the row stores
+// keep: one row per measurement, tag set and time, holding the later point's
+// value of a field both carry. The billing collector reads two months, and
+// a report that answers both with the same rows hands the sinks each row
+// twice; InfluxDB, PostgreSQL, Graphite and Elasticsearch each kept one and
+// the exporter added up two, so the Prometheus Spend panel read exactly double
+// the other four. A count read the same pull request as two items and
+// averaged it twice, and a snapshot kept the first of two readings stamped at
+// the same instant where every store keeps the last.
+func TestAPointReadTwiceIsOneRow(t *testing.T) {
+	day := time.Date(2026, 9, 18, 0, 0, 0, 0, time.UTC)
+	repo := map[string]string{"owner": "octocat", "repo": "hello-world", "full_name": "octocat/hello-world"}
+	with := func(extra map[string]string) map[string]string {
+		tags := maps.Clone(repo)
+		maps.Copy(tags, extra)
+		return tags
+	}
+	minutes := Point{
+		Measurement: "gh_billing_usage",
+		Tags:        with(map[string]string{"user": "octocat", "product": "Actions", "sku": "Actions Linux", "unit": "Minutes"}),
+		Fields:      map[string]any{"quantity": 214.0, "gross": 1.712, "net": 0.0},
+		Time:        day,
+	}
+	// The same row, its tags spelled with an empty one: the line protocol,
+	// PostgreSQL and Elasticsearch write no tag for an empty value, so it is
+	// the same row there too. Graphite writes the node `none` for it and
+	// would hold two paths.
+	again := minutes
+	again.Tags = with(map[string]string{"user": "octocat", "product": "Actions", "sku": "Actions Linux", "unit": "Minutes", "org": ""})
+	merged := func(n int, seconds float64) Point {
+		return Point{
+			Measurement: "gh_pull_request",
+			Tags:        with(map[string]string{"state": "MERGED", "author": "octocat"}),
+			Fields:      map[string]any{"number": n, "seconds_to_merge": seconds},
+			Time:        day.Add(time.Duration(n) * time.Hour),
+		}
+	}
+	reading := func(stars int) Point {
+		return Point{Measurement: "gh_repo", Tags: maps.Clone(repo), Fields: map[string]any{"stars": stars}, Time: day}
+	}
+	batch := []Point{
+		minutes, again,
+		merged(1, 100), merged(2, 300), merged(1, 100),
+		reading(5), reading(9),
+	}
+
+	rd := NewReducer()
+	for sweep := 1; sweep <= 2; sweep++ {
+		out, taken := rd.Reduce(batch)
+		if taken != len(batch) {
+			// A point that rewrites a row the batch already had is taken,
+			// the way a store accepts it, and not reported as filtered.
+			t.Errorf("sweep %d: took %d of %d points", sweep, taken, len(batch))
+		}
+		got := map[string]map[string]any{}
+		for _, p := range out {
+			got[p.Measurement] = p.Fields
+		}
+		if bill := got["gh_billing_usage"]; bill["quantity"] != 214.0 || bill["gross"] != 1.712 {
+			t.Errorf("sweep %d: the same billing row twice summed to %v, want the one row's 214 minutes and 1.712",
+				sweep, bill)
+		}
+		prs := got["gh_pull_requests"]
+		if prs["count"] != 2 || prs["total"] != 2 || prs["seconds_to_merge_mean"] != 200.0 {
+			t.Errorf("sweep %d: two pull requests, one read twice, reduced to count %v total %v mean %v; want 2, 2 and 200",
+				sweep, prs["count"], prs["total"], prs["seconds_to_merge_mean"])
+		}
+		if stars := got["gh_repo"]["stars"]; stars != 9 {
+			t.Errorf("sweep %d: two readings at one instant kept %v stars, want the later 9", sweep, stars)
+		}
+	}
+}
+
+// TestAPointReadTwiceKeepsTheFieldsOfBoth: the row a repeated point makes
+// takes a field both carry from the later one and keeps a field only one of
+// them carried, whichever it was, into a map of its own, so the batch the
+// caller still holds is not changed under it.
+func TestAPointReadTwiceKeepsTheFieldsOfBoth(t *testing.T) {
+	day := time.Date(2026, 9, 18, 0, 0, 0, 0, time.UTC)
+	tags := map[string]string{"user": "octocat", "product": "Actions", "sku": "Actions Linux", "unit": "Minutes"}
+	first := Point{
+		Measurement: "gh_billing_usage", Tags: tags, Time: day,
+		Fields: map[string]any{"quantity": 200.0, "gross": 1.6},
+	}
+	later := Point{
+		Measurement: "gh_billing_usage", Tags: tags, Time: day,
+		Fields: map[string]any{"quantity": 214.0, "net": 0.0},
+	}
+	out, taken := rows([]Point{first, later})
+	if taken != 2 || len(out) != 1 {
+		t.Fatalf("two readings of one row made %d rows of %d taken, want 1 of 2", len(out), taken)
+	}
+	want := map[string]any{"quantity": 214.0, "gross": 1.6, "net": 0.0}
+	if !maps.Equal(out[0].Fields, want) {
+		t.Errorf("the row holds %v, want %v", out[0].Fields, want)
+	}
+	if len(first.Fields) != 2 || first.Fields["quantity"] != 200.0 {
+		t.Errorf("the first reading was changed under its caller: %v", first.Fields)
+	}
+}
+
+// TestAnUpstreamRepositoryIsItsNewestReading: the repositories the account
+// contributed to are read on every outbound sweep, and the exporter serves
+// each one's newest star count, visibility and forks, one series per
+// repository whatever the number of sweeps that saw it.
+func TestAnUpstreamRepositoryIsItsNewestReading(t *testing.T) {
+	base := time.Date(2026, 9, 26, 10, 0, 0, 0, time.UTC)
+	goSDK := map[string]string{"full_name": "modelcontextprotocol/go-sdk", "owner": "modelcontextprotocol", "repo": "go-sdk"}
+	beszel := map[string]string{"full_name": "henrygd/beszel", "owner": "henrygd", "repo": "beszel"}
+	out := Summarize([]Point{
+		{Measurement: "gh_upstream_repo", Tags: goSDK, Fields: map[string]any{"stars": 5152, "private": false, "language": "Go"}, Time: base},
+		{Measurement: "gh_upstream_repo", Tags: goSDK, Fields: map[string]any{"stars": 5153, "private": false, "language": "Go"}, Time: base.Add(time.Hour)},
+		{Measurement: "gh_upstream_repo", Tags: beszel, Fields: map[string]any{"stars": 25771, "forks": 1047, "private": false}, Time: base},
+	})
+	if len(out) != 2 {
+		t.Fatalf("got %d series, want one per repository: %+v", len(out), out)
+	}
+	for _, g := range out {
+		if g.Measurement != "gh_upstream_repo" || len(g.Tags) != 3 {
+			t.Errorf("gauge = %s %v, want gh_upstream_repo by the repository's three tags", g.Measurement, g.Tags)
+		}
+		if g.Tags["repo"] == "go-sdk" && g.Fields["stars"] != 5153 {
+			t.Errorf("go-sdk stars = %v, want the newest reading, 5153", g.Fields["stars"])
+		}
+	}
+}
+
+// TestTheSnapshotsTheDashboardsAddUpKeepTwoOwnersApart: the dashboards add
+// the cache and artifact bytes, the downloads and the open alerts up across
+// repositories, and the exporter kept each of the five measurements by `repo`
+// alone. Two owners' repositories of one name were then one series, the newer
+// reading replaced the other's, and every sum lost it, before any query ran.
+// #97 found it beside the same fault in the SQL and Elasticsearch queries.
+func TestTheSnapshotsTheDashboardsAddUpKeepTwoOwnersApart(t *testing.T) {
+	base := time.Date(2026, 9, 27, 10, 0, 0, 0, time.UTC)
+	for m, field := range map[string]string{
+		"gh_actions_cache": "size_bytes", "gh_artifact_total": "live_bytes", "gh_release": "downloads",
+		"gh_dependabot_alert": "open", "gh_code_scanning_alert": "open",
+	} {
+		var points []Point
+		for i, owner := range []string{"alice", "acme"} {
+			points = append(points, Point{
+				Measurement: m,
+				Tags: map[string]string{
+					"owner": owner, "repo": "dotfiles", "full_name": owner + "/dotfiles",
+					"severity": "high", "ecosystem": "npm", "tool": "CodeQL", "tag": "v1.0.0",
+				},
+				Fields: map[string]any{field: float64(i + 1)}, Time: base.Add(time.Duration(i) * time.Hour),
+			})
+		}
+		var total float64
+		names := map[string]bool{}
+		for _, g := range Summarize(points) {
+			v, _ := g.Fields[field].(float64)
+			total += v
+			names[g.Tags["full_name"]] = true
+		}
+		if total != 3 || !names["alice/dotfiles"] || !names["acme/dotfiles"] {
+			t.Errorf("%s: the exporter holds %v in all over %v, want alice/dotfiles and "+
+				"acme/dotfiles apart, 3 in all", m, total, names)
+		}
+	}
+}
+
+// TestEveryRuleThatNamesARepositoryNamesItInFull: a rule that keeps one of the
+// three tags that name a repository keeps all three, so that no reduction
+// makes two owners' repositories of one name one series. Forty-six rules
+// kept `repo` alone until 2.6.1, the #97 class the five above were the first
+// of: the traffic, the pull requests, the workflow runs and every
+// configuration table merged alice/x and acme/x before any query ran, and a
+// snapshot kept the newer reading of the two. The two comment counts kept no
+// repository at all, where the dashboards list them per repository, so they
+// are held to naming one.
+func TestEveryRuleThatNamesARepositoryNamesItInFull(t *testing.T) {
+	base := time.Date(2026, 9, 27, 10, 0, 0, 0, time.UTC)
+	listedPerRepository := []string{"gh_issue_comment", "gh_discussion_comment"}
+	checked := 0
+	for m, r := range promRules {
+		named := slices.Contains(listedPerRepository, m) || slices.ContainsFunc(r.keep, func(k string) bool {
+			return k == "owner" || k == "repo" || k == "full_name"
+		})
+		if !named || m == "gh_repo_archived" {
+			// gh_repo_archived keeps the owner and no repository on purpose: a
+			// count of the repositories ever archived, one gauge per owner.
+			continue
+		}
+		for _, k := range []string{"owner", "repo", "full_name"} {
+			if !slices.Contains(r.keep, k) {
+				t.Errorf("%s keeps %v, not %s: the three tags that name a repository travel together",
+					m, r.keep, k)
+			}
+		}
+		if names := twoOwnersReduced(m, r.keep, base); !names["alice/dotfiles"] || !names["acme/dotfiles"] {
+			t.Errorf("%s: the exporter holds %v for alice/dotfiles and acme/dotfiles, want the two apart", m, names)
+		}
+		checked++
+	}
+	if checked < 50 {
+		t.Errorf("checked %d rules that name a repository, fewer than the fifty there are", checked)
+	}
+}
+
+// twoOwnersReduced is the full names the reduction of measurement m keeps
+// over a point of alice/dotfiles and one of acme/dotfiles an hour later,
+// every other kept tag the same.
+func twoOwnersReduced(m string, keep []string, base time.Time) map[string]bool {
+	var points []Point
+	for i, owner := range []string{"alice", "acme"} {
+		tags := map[string]string{"owner": owner, "repo": "dotfiles", "full_name": owner + "/dotfiles"}
+		for _, k := range keep {
+			if tags[k] == "" {
+				tags[k] = "t"
+			}
+		}
+		points = append(points, Point{
+			Measurement: m, Tags: tags, Fields: map[string]any{"v": float64(i + 1)},
+			Time: base.Add(time.Duration(i) * time.Hour),
+		})
+	}
+	names := map[string]bool{}
+	for _, g := range Summarize(points) {
+		names[g.Tags["full_name"]] = true
+	}
+	return names
+}
+
 func TestSummarizeSumsAWindow(t *testing.T) {
 	base := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	var pts []Point
@@ -347,6 +574,31 @@ func TestTheDailyStarHistoryIsNotAGauge(t *testing.T) {
 	}
 	if star := promRules["gh_star_day"]; star.mode != skip {
 		t.Errorf("gh_star_day reduces with mode %v, want skip", star.mode)
+	}
+}
+
+// TestAGitTagIsNotAGauge: a tag's row is where it was set and when, and a tag
+// moved is a second row, so there is no current value to reduce the history
+// to. The count of tags per repository is gh_repo_total's.
+func TestAGitTagIsNotAGauge(t *testing.T) {
+	at := time.Date(2026, 9, 1, 7, 47, 51, 0, time.UTC)
+	pts := []Point{
+		{
+			Measurement: "gh_tag",
+			Tags:        map[string]string{"full_name": "o/a", "owner": "o", "repo": "a", "tag": "v2"},
+			Fields:      map[string]any{"tags": 1, "annotated": true, "commit": "aaaa"}, Time: at,
+		},
+		{
+			Measurement: "gh_tag",
+			Tags:        map[string]string{"full_name": "o/a", "owner": "o", "repo": "a", "tag": "v2"},
+			Fields:      map[string]any{"tags": 1, "annotated": true, "commit": "bbbb"}, Time: at.AddDate(0, 1, 0),
+		},
+	}
+	if out := Summarize(pts); len(out) != 0 {
+		t.Fatalf("the tags were reduced to %+v, want nothing", out)
+	}
+	if tag := promRules["gh_tag"]; tag.mode != skip {
+		t.Errorf("gh_tag reduces with mode %v, want skip", tag.mode)
 	}
 }
 
@@ -657,7 +909,7 @@ func TestIdentifiersAreNeverAveraged(t *testing.T) {
 		},
 		{
 			"gh_commit", "gh_commits",
-			map[string]string{"repo": "a", "author": "octocat", "signature": "VALID"},
+			map[string]string{"repo": "a", "signature": "VALID"},
 			"pull_request",
 			[2]any{494, 496},
 			"additions",
@@ -850,6 +1102,33 @@ func isAnyValuedMap(expr ast.Expr) bool {
 // TestPromotedFieldsBecomeLabels pins the one place a moving state is still a
 // label.
 //
+// TestAStarredRepositorysLanguageIsTheLabelOfItsField: the language is a
+// field since 2.10.0, and "Languages starred" still groups the stars given
+// by it, so the exporter reads it back as the label of the same name; the
+// repository is no label, since that is a series per star.
+func TestAStarredRepositorysLanguageIsTheLabelOfItsField(t *testing.T) {
+	at := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	star := func(full, language string) Point {
+		return Point{
+			Measurement: "gh_star_given",
+			Tags:        map[string]string{"user": "octocat", "full_name": full},
+			Fields:      map[string]any{"stars": 1, "repo_stars": 10, "repo_language": language}, Time: at,
+		}
+	}
+	byLanguage := map[string]Point{}
+	for _, p := range Summarize([]Point{star("a/go1", "Go"), star("a/go2", "Go"), star("a/rs", "Rust")}) {
+		if p.Measurement == "gh_stars_given" {
+			byLanguage[p.Tags["repo_language"]] = p
+		}
+	}
+	if len(byLanguage) != 2 || byLanguage["Go"].Fields["count"] != 2 || byLanguage["Rust"].Fields["count"] != 1 {
+		t.Fatalf("three stars in two languages reduce to %v", byLanguage)
+	}
+	if _, kept := byLanguage["Go"].Tags["full_name"]; kept {
+		t.Errorf("the repository is a label: %v", byLanguage["Go"].Tags)
+	}
+}
+
 // An alert's state, an issue's resolution and whether a discussion has its
 // answer are fields in every store that keys a row by its tags and its time,
 // because as tags they doubled the row the moment they changed. The exporter
@@ -861,13 +1140,13 @@ func isAnyValuedMap(expr ast.Expr) bool {
 func TestPromotedFieldsBecomeLabels(t *testing.T) {
 	at := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 	alert := func(number, state string, resolve any) Point {
-		fields := map[string]any{"alerts": 1, "alert_state": state}
+		fields := map[string]any{"alerts": 1, "alert_state": state, "alert_severity": "high"}
 		if resolve != nil {
 			fields["seconds_to_resolve"] = resolve
 		}
 		return Point{
 			Measurement: "gh_dependabot_alert_item",
-			Tags:        map[string]string{"repo": "a", "severity": "high", "number": number},
+			Tags:        map[string]string{"repo": "a", "number": number},
 			Fields:      fields, Time: at,
 		}
 	}
@@ -908,6 +1187,11 @@ func TestPromotedFieldsBecomeLabels(t *testing.T) {
 	}
 	if byState["fixed"].Fields["count"] != 2 || byState["open"].Fields["count"] != 1 {
 		t.Errorf("counts by state: fixed = %v, open = %v", byState["fixed"].Fields["count"], byState["open"].Fields["count"])
+	}
+	// The severity moved to the fields in 2.9.0, and the panels that count
+	// resolved alerts by it read it here as the label of the same name.
+	if byState["fixed"].Tags["alert_severity"] != "high" {
+		t.Errorf("the alert's severity is not a label: %v", byState["fixed"].Tags)
 	}
 	if byState["fixed"].Fields["seconds_to_resolve_mean"] != 200.0 {
 		t.Errorf("the mean time to resolve is over the resolved alerts only: got %v, want 200",
@@ -954,16 +1238,42 @@ func TestKeptTagsLeavesOutAnEmptyValue(t *testing.T) {
 
 // TestPromoteWritesEachKindOfFieldAsItsText writes a number in full decimal,
 // never rounded to one digit, and adds no label for an empty string, a missing
-// field or a value that is not a number.
+// field or a value that is not a number, and a field labelAs names under that
+// label.
 func TestPromoteWritesEachKindOfFieldAsItsText(t *testing.T) {
 	tags := map[string]string{}
 	promote(tags, map[string]any{
 		"parent": 12345, "share": 0.25, "answered": false, "state": "open",
 		"empty": "", "when": time.Unix(1, 0),
-	}, []string{"parent", "share", "answered", "state", "empty", "when", "absent"})
-	want := map[string]string{"parent": "12345", "share": "0.25", "answered": "false", "state": "open"}
+	}, []string{"parent", "share", "answered", "state", "empty", "when", "absent"}, map[string]string{"state": "status"})
+	want := map[string]string{"parent": "12345", "share": "0.25", "answered": "false", "status": "open"}
 	if !maps.Equal(tags, want) {
 		t.Errorf("labels = %v, want %v", tags, want)
+	}
+}
+
+// TestACommitsAuthorKeepsItsLabel: commit_author is a field of gh_commit
+// since 2.12.0, where author was a tag, and the exporter still labels each
+// series author, so no series changes name at the upgrade. A commit whose
+// author GitHub stops matching moves from one series to the other, counted
+// once in each over a range that holds the move, which is the exporter's
+// limit and not a row.
+func TestACommitsAuthorKeepsItsLabel(t *testing.T) {
+	at := time.Date(2026, 11, 9, 0, 6, 59, 0, time.UTC)
+	out := Summarize([]Point{{
+		Measurement: "gh_commit",
+		Tags:        map[string]string{"owner": "o", "repo": "r", "full_name": "o/r", "sha": "3fa2df962b9d", "signature": "VALID"},
+		Fields:      map[string]any{"commit_author": "zgy", "default_branch": "main", "gate": "SUCCESS", "additions": 3},
+		Time:        at,
+	}})
+	if len(out) != 1 {
+		t.Fatalf("one commit reduces to %d points", len(out))
+	}
+	want := map[string]string{
+		"owner": "o", "repo": "r", "full_name": "o/r", "signature": "VALID", "gate": "SUCCESS", "author": "zgy",
+	}
+	if !maps.Equal(out[0].Tags, want) {
+		t.Errorf("labels = %v, want %v", out[0].Tags, want)
 	}
 }
 
@@ -984,6 +1294,25 @@ func TestReducerCountsARowWithoutAPositiveEventCountAsOne(t *testing.T) {
 	}
 }
 
+// TestReducerCountsARowWhoseEventCountNoIntHoldsAsOne weighs a row whose
+// events is a number no int holds as one item, as it weighs a row that says
+// nothing. Converted as it was, 1e19 or an infinity came out as whatever the
+// platform makes of it, the most negative int on amd64, and the running total
+// carried that into every later reading of the series.
+func TestReducerCountsARowWhoseEventCountNoIntHoldsAsOne(t *testing.T) {
+	at := time.Date(2026, 9, 12, 7, 23, 54, 0, time.UTC)
+	for _, events := range []any{1e19, math.Inf(1), math.Inf(-1), math.NaN()} {
+		out, _ := NewReducer().Reduce([]Point{{
+			Measurement: "gh_repo_activity",
+			Tags:        map[string]string{"repo": "a", "activity": "push"},
+			Fields:      map[string]any{"events": events}, Time: at,
+		}})
+		if len(out) != 1 || out[0].Fields["total"] != 1 {
+			t.Errorf("events %v: %+v, want a total of one", events, out)
+		}
+	}
+}
+
 // TestSummarizeLeavesOutAWindowWithNothingToAdd publishes no gauge for a summed
 // measurement whose points carry no number.
 func TestSummarizeLeavesOutAWindowWithNothingToAdd(t *testing.T) {
@@ -993,5 +1322,161 @@ func TestSummarizeLeavesOutAWindowWithNothingToAdd(t *testing.T) {
 	}})
 	if len(out) != 0 {
 		t.Errorf("a window with no number became %+v", out)
+	}
+}
+
+// TestAPriceIsNotAddedUpAcrossTheDaysItWasBilled: the billing report writes a
+// row per repository, SKU and day, and each row carries the SKU's price
+// beside the minutes and the money. Minutes and money add up over the days;
+// a price does not, and the exporter read three days of Linux minutes at
+// 0.008 as a price of 0.024, where the row stores' MAX(price_per_unit) and
+// Elasticsearch's max read 0.008.
+func TestAPriceIsNotAddedUpAcrossTheDaysItWasBilled(t *testing.T) {
+	day := time.Date(2026, 9, 18, 0, 0, 0, 0, time.UTC)
+	billed := func(days int) Point {
+		return Point{
+			Measurement: "gh_billing_usage",
+			Tags: map[string]string{
+				"user": "octocat", "product": "Actions", "sku": "Actions Linux", "unit": "Minutes",
+				"owner": "octocat", "repo": "hello-world", "full_name": "octocat/hello-world",
+			},
+			Fields: map[string]any{"quantity": 10.0, "price_per_unit": 0.008, "gross": 0.08, "net": 0.0},
+			Time:   day.AddDate(0, 0, days),
+		}
+	}
+	out := Summarize([]Point{billed(0), billed(1), billed(2)})
+	if len(out) != 1 {
+		t.Fatalf("three days of one SKU reduced to %d series, want one: %+v", len(out), out)
+	}
+	got := out[0].Fields
+	if got["price_per_unit"] != 0.008 {
+		t.Errorf("three days billed at 0.008 read a price of %v", got["price_per_unit"])
+	}
+	if got["quantity"] != 30.0 || math.Abs(got["gross"].(float64)-0.24) > 1e-9 {
+		t.Errorf("three days of 10 minutes and 0.08 added up to %v minutes and %v, want 30 and 0.24",
+			got["quantity"], got["gross"])
+	}
+}
+
+// TestOnlyASumTakesTheHighest: highest is read by the sum reduction alone,
+// so a rule of another kind naming it would have its fields averaged or kept
+// as they are without a word.
+func TestOnlyASumTakesTheHighest(t *testing.T) {
+	for name, r := range promRules {
+		if len(r.highest) > 0 && r.mode != sum {
+			t.Errorf("%s names %v as highest, and only a sum reads that", name, r.highest)
+		}
+	}
+}
+
+// TestAPastRowIsNeitherCountedNorAveraged: history read again is for the
+// stores that keep rows. Counted, a month of commits read back by a process
+// that had just started raised github_commits_total by all of them.
+func TestAPastRowIsNeitherCountedNorAveraged(t *testing.T) {
+	t.Parallel()
+	commit := func(sha string, additions int, past bool) Point {
+		return Point{
+			Measurement: "gh_commit", Time: time.Unix(1, 0), Past: past,
+			Tags:   map[string]string{"full_name": "o/r", "sha": sha, "author": "o"},
+			Fields: map[string]any{"additions": additions, "gate": "SUCCESS"},
+		}
+	}
+	rd := NewReducer()
+	gauges, taken := rd.Reduce([]Point{commit("a", 900, true), commit("b", 5, false), commit("c", 700, true)})
+	if taken != 1 || len(gauges) != 1 {
+		t.Fatalf("%d points taken into %d series, want the one that is not past", taken, len(gauges))
+	}
+	if f := gauges[0].Fields; f["total"] != 1 || f["count"] != 1 || f["additions_mean"] != 5.0 {
+		t.Errorf("published %v, want a total and a count of one and its five lines", f)
+	}
+	if gauges, taken = rd.Reduce([]Point{commit("a", 900, true)}); taken != 0 || len(gauges) != 0 {
+		t.Errorf("a batch of history alone published %v", gauges)
+	}
+}
+
+// TestAnOrganizationsAppsCountAndItsSnapshotsKeepTheNewest: an installation is
+// dated when it was made and re-read every hour, so it is counted, once
+// however often it is read, with no mean of its marker or of the app's
+// number; the app, the policy and the secrets are daily snapshots, kept at
+// their newest reading, keyed by what names them and nothing that moves.
+func TestAnOrganizationsAppsCountAndItsSnapshotsKeepTheNewest(t *testing.T) {
+	day := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	installed := Point{
+		Measurement: "gh_org_installation",
+		Tags:        map[string]string{"org": "acme", "installation": "184747537"},
+		Fields:      map[string]any{"installed": 1, "app": "greptile-apps", "app_id": 867647, "url": "https://github.com/x"},
+		Time:        time.Date(2026, 11, 22, 18, 27, 20, 0, time.UTC),
+	}
+	app := Point{
+		Measurement: "gh_org_app",
+		Tags:        map[string]string{"org": "acme", "app": "greptile-apps"},
+		Fields:      map[string]any{"selection": "selected", "permissions_held": 14, "permissions_write": 6, "webhook_events": 7},
+		Time:        day,
+	}
+	policy := Point{
+		Measurement: "gh_org_policy",
+		Tags:        map[string]string{"org": "acme"},
+		Fields:      map[string]any{"allowed_actions": "selected", "retention_days": 90, "sha_pinning_required": 0},
+		Time:        day,
+	}
+	secret := Point{
+		Measurement: "gh_org_secret",
+		Tags:        map[string]string{"org": "acme", "kind": "actions", "secret": "KLEIDOS_DENY_EXTRA"},
+		Fields:      map[string]any{"secrets": 1, "age_days": 24, "days_since_rotation": 24, "visibility": "all"},
+		Time:        day,
+	}
+	rd := NewReducer()
+	rd.Reduce([]Point{installed, app, policy, secret})
+	gauges, _ := rd.Reduce([]Point{installed, app, policy, secret})
+	got := map[string]Point{}
+	for _, g := range gauges {
+		got[g.Measurement] = g
+	}
+	count, ok := got["gh_org_installations"]
+	if !ok {
+		t.Fatalf("no gh_org_installations among %v", gauges)
+	}
+	if count.Fields["total"] != 1 || len(count.Tags) != 1 || count.Tags["org"] != "acme" {
+		t.Errorf("installations = %v %v, want one installation of acme however often it is read", count.Tags, count.Fields)
+	}
+	for _, f := range []string{"installed_mean", "app_id_mean"} {
+		if _, published := count.Fields[f]; published {
+			t.Errorf("installations publish %s, the mean of a marker or of an app's number", f)
+		}
+	}
+	if a := got["gh_org_app"]; len(a.Tags) != 2 || a.Fields["permissions_write"] != 6 {
+		t.Errorf("app = %v %v, want its newest reading under its organization and app alone", a.Tags, a.Fields)
+	}
+	if p := got["gh_org_policy"]; p.Fields["retention_days"] != 90 {
+		t.Errorf("policy = %v", p.Fields)
+	}
+	if s := got["gh_org_secret"]; s.Tags["secret"] != "KLEIDOS_DENY_EXTRA" || s.Fields["days_since_rotation"] != 24 {
+		t.Errorf("secret = %v %v", s.Tags, s.Fields)
+	}
+}
+
+// TestAReadingKeptCarriesNoLabelThatMoves: a keepLast rule publishes the
+// newest reading of a series. A field read as a label there, which an owner
+// can change in place, is a value of the series and not its key (currentKey),
+// so the OTLP sink and the exporter replace the series when it moves; up to
+// 2.11.0 they kept the series of the old value beside the new one with its
+// numbers frozen, and gh_org_app with its selection of repositories as a
+// label drew the app twice once it moved from selected to all. A range query
+// over Prometheus's own history still sees both series across the change,
+// so a reading kept takes a label only where its panel reads the newest
+// value alone. A count may carry one, since its running total is the
+// history.
+//
+// gh_contributor and gh_milestone are the exceptions, and their labels are
+// what their panels name: the login names the person beside the id the
+// series is keyed by, and bot and own leave GitHub's apps and the account
+// out; a milestone's state is the State column of a table of the newest
+// readings, and was a tag until 2.12.0.
+func TestAReadingKeptCarriesNoLabelThatMoves(t *testing.T) {
+	named := map[string]bool{"gh_contributor": true, "gh_milestone": true}
+	for m, r := range promRules {
+		if r.mode == keepLast && !named[m] && (len(r.labels) > 0 || len(r.flags) > 0) {
+			t.Errorf("%s keeps its newest reading and reads %v %v as labels", m, r.labels, r.flags)
+		}
 	}
 }

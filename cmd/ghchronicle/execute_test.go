@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -875,7 +876,7 @@ func everySinkConfig(t *testing.T, dir, dump string) *config.Config {
 // so a list of names exempted four contracts where two were meant, and the two
 // that filter were never held to anything.
 func isVerbatimDump(s sink.Sink) bool {
-	switch dump := s.(type) {
+	switch dump := sink.Inner(s).(type) {
 	case *sink.StdoutJSON:
 		return true
 	case *sink.File:
@@ -909,7 +910,7 @@ func TestNoSinkCountsAPointItCannotStore(t *testing.T) {
 		t.Run(dump, func(t *testing.T) {
 			dir := t.TempDir()
 			logger, _ := newLogger(config.Log{Level: "error"}, io.Discard)
-			built, err := buildSinks(everySinkConfig(t, dir, dump), logger, false)
+			built, _, err := buildSinks(everySinkConfig(t, dir, dump), logger, false, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -952,6 +953,93 @@ func countUnstorable(t *testing.T, built []sink.Sink) int {
 	return dumps
 }
 
+// TestTheRunnerIsToldWhenNoLedgerRemembersTheStores: the runs the cache file
+// remembers keep their jobs from being listed again, which is right only
+// while a write ledger says what the stores hold. Deleting the ledger is how
+// the documentation has a wiped store filled again, and a store with no ledger
+// of its own, or a run that opens none, a -once beside the service, or that
+// writes through it, a backfill, is offered every point every time; in
+// each of those the runner is told, and lists the jobs with the rest. Only the
+// deleted ledger is this start's doing, and only it is news: the others
+// forget at every start of the same configuration, which the runner is told
+// too, so that it does not report them at Info every time.
+func TestTheRunnerIsToldWhenNoLedgerRemembersTheStores(t *testing.T) {
+	remembers := sink.LoadLedger("", 0, 0)
+	_, commit := remembers.Reserve("influxdb", []sink.Point{{
+		Measurement: "gh_repo", Fields: map[string]any{"stars": 1}, Time: time.Now(),
+	}})
+	commit()
+	empty := func() *sink.Ledger { return sink.LoadLedger(filepath.Join(t.TempDir(), "state-written.bin"), 0, 0) }
+	off := false
+	influx := func(dedupe *bool) *config.Config {
+		return &config.Config{Sinks: config.Sinks{Influx: &config.InfluxSink{URL: "http://influx:8181", Dedupe: dedupe}}}
+	}
+	lokiOnly := &config.Config{Sinks: config.Sinks{Loki: &config.LokiSink{URL: "http://loki:3100/loki/api/v1/push"}}}
+	sql := func(dedupe *bool) *config.Config {
+		return &config.Config{Sinks: config.Sinks{SQL: &config.SQLSink{Path: "-", Dedupe: dedupe}}}
+	}
+	on := true
+	through := sink.LoadLedger("", 0, 0)
+	_, commit = through.Reserve("influxdb", []sink.Point{{
+		Measurement: "gh_repo", Fields: map[string]any{"stars": 1}, Time: time.Now(),
+	}})
+	commit()
+	through.WriteThrough()
+	for _, tc := range []struct {
+		name               string
+		cfg                *config.Config
+		ledger             *sink.Ledger
+		oneShot            bool
+		forgot, everyStart bool
+	}{
+		{"a ledger that remembers", influx(nil), remembers, false, false, false},
+		{"a -once whose ledger remembers", influx(nil), remembers, true, false, false},
+		{"a run that opens no ledger", influx(nil), nil, true, true, true},
+		{"a backfill, which writes through", influx(nil), through, true, true, true},
+		{"a ledger file deleted", influx(nil), empty(), false, true, false},
+		{"a store that keeps no ledger", influx(&off), remembers, false, true, true},
+		{"sinks none of which can keep one", lokiOnly, empty(), false, true, true},
+		{"the service's SQL file", sql(nil), remembers, false, false, false},
+		{"a -once's SQL, which keeps none unless told", sql(nil), remembers, true, true, true},
+		{"a -once's SQL told to keep one", sql(&on), remembers, true, false, false},
+	} {
+		forgot, everyStart := ledgerForgot(tc.cfg, tc.ledger, tc.oneShot)
+		if forgot != tc.forgot || everyStart != tc.everyStart {
+			t.Errorf("%s: ledgerForgot = %v, %v, want %v, %v", tc.name, forgot, everyStart, tc.forgot, tc.everyStart)
+		}
+	}
+
+	cfg := everySinkConfig(t, t.TempDir(), "json")
+	logger, _ := newLogger(config.Log{Level: "error"}, io.Discard)
+	for _, tc := range []struct {
+		name string
+		o    options
+		want bool
+	}{
+		{"the service", options{}, true},
+		{"-once", options{once: true}, true},
+		{"a card with sinks", options{card: "card.svg"}, true},
+		{"-once with a card", options{once: true, card: "card.svg"}, true},
+		{"a card-only run", options{card: "card.svg", cardOnly: true}, false},
+		{"-backfill, which writes through it", options{backfill: true}, true},
+		{"-migrate -yes", options{migrate: true, yes: true}, false},
+	} {
+		lock, keep, err := holdLedger(context.Background(), cfg, tc.o.ledgerHolder(), onceWait(cfg, &tc.o), logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		built, ledger, err := buildSinks(cfg, logger, tc.o.oneShot(), keep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closeAll(t, built)
+		_ = lock.Release()
+		if (ledger != nil) != tc.want {
+			t.Errorf("%s: buildSinks handed back the ledger %v, want one %v", tc.name, ledger != nil, tc.want)
+		}
+	}
+}
+
 // TestBuildSinksBuildsEveryConfiguredSink configures all ten sinks and gets
 // ten, the exporter left out of a one-shot run, and a point written through
 // each HTTP store that refuses it logged in the command's own words.
@@ -961,7 +1049,7 @@ func TestBuildSinksBuildsEveryConfiguredSink(t *testing.T) {
 	var logs syncBuffer
 	logger, _ := newLogger(config.Log{Level: "debug"}, &logs)
 
-	oneShot, err := buildSinks(cfg, logger, true)
+	oneShot, _, err := buildSinks(cfg, logger, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -971,7 +1059,7 @@ func TestBuildSinksBuildsEveryConfiguredSink(t *testing.T) {
 	}
 	closeAll(t, oneShot)
 
-	serving, err := buildSinks(cfg, logger, false)
+	serving, _, err := buildSinks(cfg, logger, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1015,7 +1103,7 @@ func TestTheLokiSinkKeepsAnHourWhenTheConfigSaysNothing(t *testing.T) {
 		DedupeFile: "off",
 	}}
 	logger, _ := newLogger(config.Log{Level: "error"}, io.Discard)
-	built, err := buildSinks(cfg, logger, false)
+	built, _, err := buildSinks(cfg, logger, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1029,13 +1117,136 @@ func TestTheLokiSinkKeepsAnHourWhenTheConfigSaysNothing(t *testing.T) {
 	}
 }
 
+// TestEachLateStreamLooksBackItsFamilysCadence reads the lookbacks the Loki
+// sink is built with from the cadences the configuration resolves, the
+// built-in ones and a slower one of a family, since every line is dated when
+// the thing happened, a release at its publication, a fork at its creation, a
+// fix at its merge, and the first pass to see any of them is the one after
+// it. One family's cadence moves its own streams' lookbacks and no other, and
+// a family that is off, job logs by default, has none.
+func TestEachLateStreamLooksBackItsFamilysCadence(t *testing.T) {
+	// lookbacks is the defaults, each family at its built-in cadence plus the
+	// hour of max_age, with what a case changes laid over them.
+	lookbacks := func(over map[string]time.Duration, drop ...string) map[string]time.Duration {
+		hour, quarter := 2*time.Hour, 75*time.Minute
+		out := map[string]time.Duration{
+			"release": hour, "external_contribution": hour, "star": hour, "star_given": hour,
+			"pull_request": hour, "review": hour, "issue": hour, "review_thread": hour,
+			"commit": hour, "alert": hour, "advisory": hour, "advisory_reported": hour,
+			"advisory_fix": hour, "code_scanning": hour, "discussion": hour, "app_installed": hour,
+			"secret_alert": hour,
+			"workflow_run": quarter, "repo_activity": quarter, "event": quarter, "notification": quarter,
+			"deployment": 90 * time.Minute, "webhook": 7 * time.Hour,
+			"fork": 13 * time.Hour, "package": 13 * time.Hour,
+			"rule_suite": 25 * time.Hour, "ruleset": 25 * time.Hour, "tag": 25 * time.Hour,
+		}
+		maps.Copy(out, over)
+		for _, k := range drop {
+			delete(out, k)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		families map[string]string
+		want     map[string]time.Duration
+	}{
+		{nil, lookbacks(nil)},
+		{map[string]string{"repo": "6h"}, lookbacks(map[string]time.Duration{"release": 7 * time.Hour})},
+		{map[string]string{"outbound": "6h"}, lookbacks(map[string]time.Duration{"external_contribution": 7 * time.Hour, "star_given": 7 * time.Hour})},
+		{map[string]string{"rulesets": "6h"}, lookbacks(map[string]time.Duration{"rule_suite": 7 * time.Hour, "ruleset": 7 * time.Hour})},
+		{map[string]string{"rulesets": "0"}, lookbacks(nil, "rule_suite", "ruleset")},
+		{map[string]string{"reported": "6h"}, lookbacks(map[string]time.Duration{"advisory_reported": 7 * time.Hour, "advisory_fix": 7 * time.Hour})},
+		{map[string]string{"advisories": "0"}, lookbacks(nil, "advisory")},
+		{map[string]string{"forks": "24h"}, lookbacks(map[string]time.Duration{"fork": 25 * time.Hour})},
+		{map[string]string{"joblogs": "30m"}, lookbacks(map[string]time.Duration{"job_log": 90 * time.Minute})},
+		{map[string]string{"orgs": "6h"}, lookbacks(map[string]time.Duration{"app_installed": 7 * time.Hour})},
+		{map[string]string{"branches": "6h"}, lookbacks(map[string]time.Duration{"tag": 7 * time.Hour})},
+	} {
+		loki, built := builtLoki(t, tc.families)
+		if !maps.Equal(loki.Lookback, tc.want) {
+			t.Errorf("every.families %v: the streams look back %v, want %v", tc.families, loki.Lookback, tc.want)
+		}
+		closeAll(t, built)
+	}
+}
+
+// TestAContributionMergedAnHourAndAHalfAgoReachesLoki writes through the sink
+// the configuration builds, at the default cadence of `outbound` and the
+// default max_age, both an hour. A contribution's line is dated when the item
+// closed, and the first outbound pass to see it is the one after, so an item
+// merged just after one pass read the searches is most of an hour old when the
+// next pass writes, and more when that pass runs late: max_age alone left out
+// every such line for good. One past the lookback, which an earlier pass would
+// have sent, still stays out.
+func TestAContributionMergedAnHourAndAHalfAgoReachesLoki(t *testing.T) {
+	loki, built := builtLoki(t, nil)
+	defer closeAll(t, built)
+	var body strings.Builder
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body.Write(raw)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	loki.URL = srv.URL
+
+	now := time.Now()
+	merged := func(number string, at time.Time) sink.Point {
+		return sink.Point{
+			Measurement: "gh_external_contribution",
+			Tags: map[string]string{
+				"user": "octocat", "full_name": "o/r", "owner": "o", "repo": "r",
+				"number": number, "kind": "pull_request", "state": "merged",
+			},
+			Fields: map[string]any{"contributions": 1, "merged": 1}, Time: at,
+		}
+	}
+	written, err := loki.Write(context.Background(), []sink.Point{
+		merged("7", now.Add(-90*time.Minute)), merged("8", now.Add(-2*time.Hour-10*time.Minute)),
+	})
+	if d, ok := errors.AsType[*sink.DroppedError](err); !ok || d.N != 1 {
+		t.Errorf("Write = %v, want the one merged past the lookback reported dropped", err)
+	}
+	if written != 1 || !strings.Contains(body.String(), "o/r#7 was merged") || strings.Contains(body.String(), "o/r#8") {
+		t.Errorf("wrote %d lines, want the one merged an hour and a half ago alone: %s", written, body.String())
+	}
+}
+
+// builtLoki is the Loki sink buildSinks makes of a configuration with these
+// cadences and a `loki:` block that says nothing else, and everything it built.
+func builtLoki(t *testing.T, families map[string]string) (*sink.Loki, []sink.Sink) {
+	t.Helper()
+	logger, _ := newLogger(config.Log{Level: "error"}, io.Discard)
+	cfg := &config.Config{
+		GitHub:  config.GitHub{Token: "t"},
+		Targets: config.Targets{User: "octocat"},
+		Every:   config.Every{Families: families},
+		Sinks: config.Sinks{
+			Loki:       &config.LokiSink{URL: "http://loki:3100/loki/api/v1/push"},
+			DedupeFile: "off",
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	built, _, err := buildSinks(cfg, logger, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loki, ok := built[0].(*sink.Loki)
+	if !ok {
+		t.Fatalf("built %s, want the loki sink", sinkNames(built))
+	}
+	return loki, built
+}
+
 // TestBuildSinksWithTheLedgerOff builds the sinks without the ledger, which
 // is what dedupe_file: off asks for, and the plain stdout sink.
 func TestBuildSinksWithTheLedgerOff(t *testing.T) {
 	cfg := &config.Config{Sinks: config.Sinks{Stdout: true, DedupeFile: "off"}}
 	var logs syncBuffer
 	logger, _ := newLogger(config.Log{Level: "debug"}, &logs)
-	got, err := buildSinks(cfg, logger, false)
+	got, _, err := buildSinks(cfg, logger, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1064,7 +1275,7 @@ func TestBuildSinksWritesJSONToStdoutOnlyWhenAskedFor(t *testing.T) {
 	} {
 		t.Run("stdout_format "+tc.format, func(t *testing.T) {
 			cfg := &config.Config{Sinks: config.Sinks{Stdout: true, StdoutFormat: tc.format, DedupeFile: "off"}}
-			built, err := buildSinks(cfg, logger, true)
+			built, _, err := buildSinks(cfg, logger, true, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1072,10 +1283,10 @@ func TestBuildSinksWritesJSONToStdoutOnlyWhenAskedFor(t *testing.T) {
 			if len(built) != 1 {
 				t.Fatalf("built %s, want stdout alone", sinkNames(built))
 			}
-			_, isJSON := built[0].(*sink.StdoutJSON)
-			_, isLines := built[0].(*sink.Stdout)
+			_, isJSON := sink.Inner(built[0]).(*sink.StdoutJSON)
+			_, isLines := sink.Inner(built[0]).(*sink.Stdout)
 			if isJSON != tc.json || isLines == tc.json {
-				t.Errorf("stdout_format %q built %T, want JSON %v", tc.format, built[0], tc.json)
+				t.Errorf("stdout_format %q built %T, want JSON %v", tc.format, sink.Inner(built[0]), tc.json)
 			}
 		})
 	}
@@ -1103,7 +1314,7 @@ func TestBuildSinksSkipsTheLedgerOnlyForASinkThatRefusesIt(t *testing.T) {
 				Telegraf:   &config.TelegrafSink{URL: url + "/telegraf", Batch: 10, Dedupe: tc.dedupe},
 				DedupeFile: filepath.Join(t.TempDir(), "written.bin"),
 			}}
-			built, err := buildSinks(cfg, logger, false)
+			built, _, err := buildSinks(cfg, logger, false, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1111,7 +1322,7 @@ func TestBuildSinksSkipsTheLedgerOnlyForASinkThatRefusesIt(t *testing.T) {
 			if len(built) != 1 {
 				t.Fatalf("built %s, want telegraf alone", sinkNames(built))
 			}
-			if _, wrapped := built[0].(*sink.Unchanged); wrapped != tc.ledger {
+			if (sink.Filtered(built[0]) != nil) != tc.ledger {
 				t.Errorf("%s built %T, want it behind the ledger: %v", tc.name, built[0], tc.ledger)
 			}
 		})

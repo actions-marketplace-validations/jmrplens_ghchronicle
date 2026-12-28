@@ -1,0 +1,362 @@
+{
+  "sections": [
+    {
+      "section": "Overview",
+      "image": "overview.png",
+      "captured": "2026-09-15",
+      "shown": ["", "Repositories", "Traffic in range", "Community", "Account"],
+      "missing": []
+    },
+    {
+      "section": "Lifetime",
+      "image": "lifetime.png",
+      "captured": "2026-09-15",
+      "shown": [
+        "Since the account began",
+        "Every repository, ever",
+        "Repositories created",
+        "Repositories archived"
+      ],
+      "missing": [
+        {
+          "title": "Workflow runs GitHub holds",
+          "why": "the image shows it under the title it had until 2.12.0, Workflow runs, ever, and counts taken before GitHub cut the runs it holds on 2026-10-11; retake it once every 2.12.0 change to the section is merged"
+        }
+      ]
+    },
+    {
+      "section": "Audience",
+      "image": "audience.png",
+      "captured": "2026-09-15",
+      "shown": [
+        "Views over time",
+        "Unique visitors over time",
+        "Clones over time",
+        "Top referrers",
+        "Top paths",
+        "Clone amplification"
+      ],
+      "missing": []
+    },
+    {
+      "section": "Stars and forks",
+      "image": "stars-and-forks.png",
+      "captured": "2026-09-15",
+      "shown": [
+        "Stars gained over time",
+        "Stars over time",
+        "Stars by repository",
+        "Recent stars",
+        "Forks over time"
+      ],
+      "missing": []
+    },
+    {
+      "section": "Contributions",
+      "image": "contributions.png",
+      "captured": "2026-09-15",
+      "shown": [
+        "Contributions over time",
+        "Contribution calendar",
+        "Contribution mix (last year)",
+        "Commits per week",
+        "Contribution totals",
+        "Commits by hour of day",
+        "Commits by weekday",
+        "Commits by repository",
+        "Contributions by year",
+        "Commits by repository, dated",
+        "Commits the profile hides"
+      ],
+      "missing": []
+    },
+    {
+      "section": "Pull requests and issues",
+      "image": "pull-requests-and-issues.png",
+      "captured": "2026-12-15",
+      "shown": [
+        "Merged and closed in range",
+        "Pull requests over time",
+        "Time to merge over time",
+        "Issues over time",
+        "Pull request size",
+        "Largest merged pull requests",
+        "Pull requests by author",
+        "Pull requests by repository",
+        "Reviewers",
+        "Reviews over time",
+        "Open the longest",
+        "Open issues the longest",
+        "Review threads over time",
+        "The review debt"
+      ],
+      "missing": []
+    },
+    {
+      "section": "Continuous integration",
+      "image": "continuous-integration.png",
+      "captured": "2026-12-09",
+      "shown": [
+        "Runs in range",
+        "Runs by outcome over time",
+        "Run duration over time",
+        "Queue wait over time",
+        "Artifact storage over time",
+        "Workflows",
+        "Slowest jobs",
+        "Slowest steps",
+        "Time on unsuccessful runs",
+        "Workflows that keep failing",
+        "Jobs that passed on a re-run",
+        "Steps that fail",
+        "Workflows idle in the range",
+        "Artifacts created over time",
+        "Artifact storage counted"
+      ],
+      "missing": []
+    },
+    {
+      "section": "Code",
+      "image": "code.png",
+      "captured": "2026-12-15",
+      "shown": [
+        "Commits",
+        "Lines changed over time",
+        "Repository activity",
+        "Commits by author",
+        "Commits by signature",
+        "Force pushes",
+        "Commits by gate state",
+        "Checks that are not Actions",
+        "Commits behind a red branch"
+      ],
+      "missing": [
+        {
+          "title": "Outside contributors",
+          "why": "added in 2.12.0, after the image was taken, below the panels it shows"
+        }
+      ]
+    },
+    {
+      "section": "Planning and community",
+      "image": "planning-and-community.png",
+      "captured": "2026-09-15",
+      "shown": [
+        "Labels",
+        "Milestones",
+        "Forks gained over time",
+        "Forks",
+        "Discussions",
+        "Latest discussions",
+        "Transitions over time",
+        "Comments left",
+        "Discussion answers",
+        "Answers elsewhere"
+      ],
+      "missing": [],
+      "stale": "Discussions and Discussion answers are drawn ten columns wide since the 2.12.0 review, beside tables four narrower, so that no heading is cut, where the image shows them at eight; retake it once the demonstration account has the rows its four refused panels read"
+    },
+    {
+      "section": "Delivery and access",
+      "image": "delivery-and-access.png",
+      "captured": "2026-12-15",
+      "shown": [
+        "Webhook failure rate",
+        "Deliveries by status code",
+        "Webhook endpoints",
+        "Rulesets",
+        "Deploy keys",
+        "Where failure output went",
+        "Webhooks configured",
+        "Environments",
+        "Stale branches",
+        "Branch protection rules",
+        "Ruleset rules and bypasses",
+        "Ruleset changes",
+        "Deployments over time",
+        "Deployments by environment"
+      ],
+      "missing": []
+    },
+    {
+      "section": "Releases",
+      "image": "releases.png",
+      "captured": "2026-09-15",
+      "shown": [
+        "Downloads",
+        "Downloads by release",
+        "Release assets",
+        "Downloads gained"
+      ],
+      "missing": [
+        {
+          "title": "Tags",
+          "why": "added in 2.12.0, after the image was taken, below the panels it shows"
+        }
+      ]
+    },
+    {
+      "section": "Security",
+      "image": "security.png",
+      "captured": "2026-12-09",
+      "shown": [
+        "Open alerts",
+        "Alerts by severity",
+        "Alerts by ecosystem",
+        "Open alerts over time",
+        "Security features",
+        "Code scanning runs",
+        "Scanning alerts resolved",
+        "Time to resolve an alert",
+        "Scan results by tool",
+        "Oldest open alerts",
+        "Security settings",
+        "Default code scanning setup",
+        "Workflow token permissions",
+        "Secret rotation",
+        "Security advisories",
+        "Advisories reported",
+        "Fixes sent for advisories",
+        "Rules bypassed"
+      ],
+      "missing": [
+        {
+          "title": "Secret scanning alerts",
+          "why": "added in 2.12.0, after the image was taken; the third value of Open alerts is not in it either"
+        }
+      ],
+      "stale": "Code scanning runs and Time to resolve an alert share their row eight and sixteen since the 2.12.0 review, where the image shows twelve and twelve; retake it once the demonstration account has a secret scanning alert"
+    },
+    {
+      "section": "Cost",
+      "image": "cost.png",
+      "captured": "2026-12-08",
+      "shown": [
+        "Spend in range",
+        "Cost over time by product",
+        "Actions minutes over time",
+        "Usage by repository",
+        "AI credits by model",
+        "Cache entries by key",
+        "Cache against the ceiling"
+      ],
+      "missing": [
+        {
+          "title": "Premium requests by model",
+          "why": "added in 2.12.0, after the image; retake it"
+        }
+      ],
+      "stale": "AI credits by model is drawn two thirds wide since 2.12.0, with Premium requests by model beside it"
+    },
+    {
+      "section": "Organizations",
+      "image": "organizations.png",
+      "captured": "2026-12-08",
+      "shown": [
+        "Organizations: people",
+        "Organizations: machinery",
+        "Organization spend in range",
+        "Organization cost over time",
+        "Organization Actions minutes",
+        "Organization usage by repo"
+      ],
+      "missing": [
+        {
+          "title": "Organizations: budgets",
+          "why": "added in 2.12.0, after the image; retake it"
+        },
+        {
+          "title": "Organizations: policy",
+          "why": "added in 2.12.0, after the image was taken on 2026-12-08; shown once the image is retaken from the demonstration account"
+        },
+        {
+          "title": "Organizations: apps",
+          "why": "added in 2.12.0, after the image was taken on 2026-12-08; shown once the image is retaken from the demonstration account"
+        },
+        {
+          "title": "Organizations: secrets",
+          "why": "added in 2.12.0, after the image was taken on 2026-12-08; shown once the image is retaken from the demonstration account"
+        }
+      ]
+    },
+    {
+      "section": "Activity",
+      "image": "activity.png",
+      "captured": "2026-09-15",
+      "shown": [
+        "Events over time",
+        "Events by type",
+        "Events by repository",
+        "Notifications",
+        "Notifications over time",
+        "Latest notifications",
+        "Work elsewhere",
+        "Languages starred",
+        "Recently starred"
+      ],
+      "missing": []
+    },
+    {
+      "section": "Inventory",
+      "image": "inventory.png",
+      "captured": "2026-09-15",
+      "shown": [
+        "Code by language",
+        "Community profile",
+        "Repositories",
+        "Topics",
+        "Packages",
+        "Gists",
+        "Container tags published",
+        "Repository settings",
+        "Account keys",
+        "Dependencies by license",
+        "Social accounts",
+        "Configuration changes",
+        "Policy files",
+        "Dependabot ecosystems",
+        "Dependencies by ecosystem",
+        "Dependency changes"
+      ],
+      "missing": [
+        {
+          "title": "Pages sites",
+          "why": "added in 2.12.0, after the image was taken; every panel below Repository settings sits seven rows lower since"
+        }
+      ],
+      "stale": "Code by language and Community profile share their row ten and fourteen since the 2.12.0 review, and Repositories, Gists, Policy files and Dependabot ecosystems leave a column to take the rest, and Packages draws Owner and Type narrower; retake it once the demonstration account has a Pages site"
+    },
+    {
+      "section": "Profile and sponsorship",
+      "image": "profile-and-sponsorship.png",
+      "captured": "2026-09-15",
+      "shown": [
+        "Sponsorship",
+        "Sponsorships",
+        "Sponsorship tiers",
+        "Pinned items",
+        "Profile flags",
+        "Star lists",
+        "Achievements",
+        "Achievement progress"
+      ],
+      "missing": [
+        {"title": "Sponsorship activity", "why": "added in 2.12.0, after the image was taken"},
+        {"title": "Private side", "why": "added in 2.12.0, after the image was taken"}
+      ],
+      "stale": "Profile flags leaves its Flag column to take the rest since the 2.12.0 review; retake it once the demonstration account has the rows its refused panels read"
+    },
+    {
+      "section": "The collector itself",
+      "image": "the-collector-itself.png",
+      "captured": "2026-12-08",
+      "shown": [
+        "Rate budget used",
+        "Every bucket",
+        "Every family",
+        "What failed, and where"
+      ],
+      "missing": []
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 ---
 title: Loki
-description: The twenty-two measurements that are events rather than numbers, and the age horizon that keeps a push from being refused.
+description: The twenty-nine measurements that are events rather than numbers, and the age horizon that keeps a push from being refused.
 searchTitle: Send GitHub events to Loki
 ---
 
@@ -27,12 +27,26 @@ release was published, that workflow failed on main, this alert was raised" are
 events: each happened once, at a known moment, and what you want later is to
 read them in order and search them, not to average them.
 
-**Twenty-two measurements have an event rendering**: stars in both directions,
+**Twenty-nine measurements have an event rendering**: stars in both directions,
 forks, releases, published package versions, pull requests, reviews, review
 threads, issues, commits, workflow runs, job logs, repository activity,
-Dependabot alerts, code scanning analyses, the event feed, notifications,
-discussions, webhook deliveries, deployments, ruleset versions and external
-contributions. Everything else is a gauge in disguise and is not sent.
+Dependabot alerts, secret scanning alerts, code scanning analyses, the event feed, notifications,
+discussions, webhook deliveries, deployments, ruleset versions, pushes that
+bypassed or failed a rule, external contributions, security advisories both
+received and reported, once each is published or closed, and the fixes sent
+through a reported advisory's private fork, once each is merged or closed, and
+the GitHub Apps installed on an organization, each dated when it was installed,
+and the git tags of each repository that is not a fork, each dated when it was
+set. Everything else is a gauge in disguise and is not sent.
+
+An installation's line names the app by its slug, which the app's owner can
+rename. The line is dated when the app was installed, so it is sent only by the
+passes inside its stream's lookback, the `orgs` cadence plus `max_age`, two
+hours at the defaults, as the section on `max_age` below explains. A rename
+after that changes the stores' row, which is keyed by the installation's id,
+and nothing in Loki, whose line keeps the name the app had; only a rename inside
+those hours gives Loki a second line at the same instant, beside the one the
+old name wrote.
 
 A measurement with no rendering is dropped in silence, which is right for a
 gauge and wrong for an event nobody has got round to: deployments and review
@@ -59,6 +73,34 @@ without keeping two copies of the data.
 someone starred acme/telemetry full_name="acme/telemetry" user="someone" starred=1
 ```
 
+Two renderings changed in 2.6.0, and one of them again in 2.6.1. A line
+already in Loki keeps the text it was sent with:
+
+- An external contribution is a line when the item closes, at the moment it
+  closed, and says what happened to the item and not who did it, since the
+  row does not say who merged or closed it:
+  `USER's pull request OWNER/REPO#N was merged` or
+  `USER's pull request OWNER/REPO#N was closed without merging`, and
+  `USER's issue OWNER/REPO#N was closed`. A closed row whose state and merged
+  flag disagree reads `USER's contribution OWNER/REPO#N`. An item still open
+  is no line at all from 2.6.1 on: its row is stamped at the start of every
+  day it is seen open, which is a reading and not something that happened,
+  and opening it is already a line of the event feed, with `action="opened"`.
+  2.6.0 sent that row as `... is open`, and only on a day an `outbound` pass
+  wrote in the first hour of the UTC day. Every line used to say
+  `USER merged OWNER/REPO#N`, open issues included.
+- A release reads `published release TAG of OWNER/REPO`, or
+  `published prerelease TAG of OWNER/REPO`, at the moment it was published. It
+  used to read `release TAG of OWNER/REPO, N downloads`, so a query filtering
+  on `downloads` matches only the old lines.
+
+In 2.11.0 a workflow run that ran nothing, which is what GitHub makes of a run
+nobody approved, reads `WORKFLOW on OWNER/REPO: failure without running a job`,
+with no duration. Every run's row carries the field `jobless` from that
+release on, and its line says it only when it is true: a line that gained
+`jobless=false` would be another text at the same instant, which Loki keeps
+beside the line an earlier release sent of every run read again.
+
 `batch` is how many entries go in one push, 1000 unless it is lowered.
 
 The stream label is `kind`, which is what you filter on first.
@@ -83,22 +125,79 @@ request from 2024.
 
 But the limit that actually bites is the other one. Loki also refuses an entry
 more than its out-of-order window behind the newest entry already in that
-stream, about two hours by default.
+stream, which is half of the ingester's `max_chunk_age`, one hour by default.
 
 **Measured against a real Loki 3**: once the stream held an entry from 19:14,
-one from 00:35 the same day came back as "entry too far behind".
+one from 00:35 the same day came back as "entry too far behind". Against Loki
+3.7.7 with its default limits, a stream holding an entry five minutes old took
+one 55 minutes old and refused one 75 minutes old.
 
-So the horizon is applied three ways:
+So the horizon is applied two ways:
 
 1. against the wall clock,
-2. against the newest entry of each stream inside the batch,
-3. against the newest entry that stream has been sent before.
+2. against the newest entry that stream has been sent before.
+
+Inside one push nothing is behind, because the sink sends each stream oldest
+first and Loki judges each entry against the newest one before it: one push of
+entries from 23 hours, 12 hours and a minute ago into an empty stream was taken
+whole.
 
 What falls outside is left out and counted, at debug level, rather than costing
 the whole push.
 
-`max_age` defaults to one hour, which is inside Loki's default window. Raise it
-only if you have raised `out_of_order_time_window` to match.
+The second check knows only what this process sent, so the first push of a
+stream after a restart can still carry an entry behind one the process before
+it sent. Loki then keeps the rest of the push and answers the whole of it with
+a 400 that names the entries it ignored. A 400 whose every reason is an entry
+too far behind or out of order is read as that: the entries it names are
+counted as dropped and the rest as written, measured against Loki 3.7.11, which
+stored the other entries of that stream and of another stream in the same
+push. A 400 for any other reason is a failure.
+
+`max_age` defaults to one hour, which is Loki's default window. Raise it only if
+you have raised Loki's `max_chunk_age` to match, since the window is half of
+it.
+
+A release is the event that shows what the horizon costs, and why every
+stream looks further back. Its line is rendered from
+`gh_release_published`, at the moment the release was published. It used to
+come from `gh_release`, which is stamped at the sweep because its downloads
+move, so every repository pass pushed every release again. Measured on 2.5.1 in production, over 30.9 hours
+and 27 `repo` passes, that was 4,313 of the 10,467 lines the sink sent, 41 per
+cent, for the 2 releases published in those hours. Dated at the publication, a
+release is first seen by the `repo` pass after it, so one published just after
+a pass read its repository is a whole cadence old when the next pass writes,
+plus however late that pass runs: a tick it lost, the slower families that ran
+before it, a restart. With `repo` and `max_age` both at their default hour,
+`max_age` alone left such a release out, and every later pass only saw it
+older.
+
+So the release stream looks back the `repo` cadence plus `max_age`: two hours
+at the defaults, seven with `repo: 6h`. Every other stream does the same with
+the cadence of the family that writes it, since every line is dated when the
+thing happened and first seen by that family's next pass: an external
+contribution at its close by `outbound`, a fork at its creation by `forks`,
+thirteen hours at the defaults, a package version by `profile`, a webhook
+delivery by `settings`, seven hours, a push that bypassed or failed a rule by
+the daily `rulesets` pass, twenty-five. Up to 2.8.1 only releases and external
+contributions looked back, and at the defaults a fork, a package version or a
+webhook delivery reached Loki only when the next pass wrote within the hour of
+it: about eleven forks in twelve were left out. A family that is off, `joblogs`
+by default, gives its stream no lookback, since it writes nothing.
+
+Each lookback is capped at six days, a day short of the week
+`reject_old_samples_max_age` allows, and it never shortens `max_age`: one set
+past six days is these streams' horizon as it is every other's. Loki refuses an
+old line only for being behind a newer one in its stream, which the second
+check above still makes. A release published in the hour before a pass is sent
+by that pass and again by the next, the same line at the same instant, which
+Loki keeps once. A contribution is sent twice the same way, and its line
+carries the item's comment count and title, which can move in between:
+measured against Loki 3.7.7, a line sent again with `comments` moved from 1 to
+2 was kept as a second line at the same instant. Under `-once` the cadence that
+matters is the schedule that runs the binary, so set `every.default` to it,
+and any family whose cadence you set on its own to the schedule as well. Every
+line is in the metrics store either way.
 
 ## What Loki is not for
 
@@ -108,8 +207,9 @@ recently, in order"; a time series answers "how much, over which period".
 
 ## Job logs belong here
 
-`every.joblogs` collects the last forty lines of every failed GitHub Actions
-job. It is text rather than a measurement, so the InfluxDB sink excludes it by
+The `joblogs` family, off until `every.families.joblogs` gives it a cadence,
+collects the last forty lines of every failed GitHub Actions job. It is text
+rather than a measurement, so the InfluxDB sink excludes it by
 default and the Prometheus exporter skips it. Loki is where it belongs, and the
 query is:
 
@@ -130,9 +230,20 @@ does a Grafana that reaches Loki by another address. A token that may not make
 the datasource costs this panel and nothing else: the run warns once and
 publishes every dashboard with the note.
 
+## Nothing to migrate
+
+A stream is its job, its kind and the configured labels, and a point's tags go
+into the line, so a release that moves a tag changes no stream, and
+[`-migrate`](/ghchronicle/install/upgrading/#migrations) has nothing to do
+here. A line is what was said when it was said, and Loki refuses entries older
+than its window anyway.
+
+Loki keeps a line per item, so two runs, or two inbox threads, of one second
+were two lines before 2.10.0 and still are: nothing is folded or moved here.
+
 ## Where to go next
 
-- [Choosing a store](/ghchronicle/sinks/) compares Loki with the other nine,
+- [Choosing a store](/ghchronicle/sinks/) compares Loki with the others,
   and holds the write ledger every one of them shares.
 - [The dashboards](/ghchronicle/dashboards/) says which of the five is drawn
   against which store, and what a panel a store cannot answer becomes.

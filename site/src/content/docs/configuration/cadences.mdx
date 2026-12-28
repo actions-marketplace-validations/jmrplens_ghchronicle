@@ -25,11 +25,11 @@ Most specific wins. A family's own entry beats its group's, a group's beats
 through to the layer below it, so a file with only `families:` in it behaves
 exactly as it always did. The value is a Go duration: `30s`, `15m`, `2h`, `36h`.
 
-| Layer              | Reaches                            | Written as              |
-| ------------------ | ---------------------------------- | ----------------------- |
-| `every.families`   | one family                         | `families: {keys: 24h}` |
-| `every.groups`     | every family of one group          | `groups: {ci: 1m}`      |
-| `every.default`    | every family neither above names   | `default: 15m`          |
+| Layer              | Reaches                             | Written as              |
+| ------------------ | ----------------------------------- | ----------------------- |
+| `every.families`   | one family                          | `families: {keys: 24h}` |
+| `every.groups`     | every family of one group           | `groups: {ci: 1m}`      |
+| `every.default`    | every family neither above names    | `default: 15m`          |
 | the built-in table | every family none of the above name | nothing                 |
 
 They are three keys of a nested block rather than three flat ones because a
@@ -72,42 +72,45 @@ against the code in both directions, so a family added, moved or re-costed
 without this table following it fails the build. `ghchronicle -groups` prints
 the same membership.
 
-| Group       | Family        | Default | Why that value                                                                                                                                  |
-| ----------- | ------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `account`   | `account`     | `12h`   | the contribution calendar changes once a day, and the whole family costs one GraphQL point                                                       |
-| `account`   | `achievements` | `24h`  | the badges on the public profile page, read from the page itself because no API lists them, and the distance to each badge's next tier from the API beside; a badge is earned over weeks and the day costs one page and some thirty GraphQL points |
-| `account`   | `billing`     | `6h`    | GitHub updates the usage report a few times a day at most                                                                                       |
-| `account`   | `history`     | `0`     | off until asked for by name: it walks every past year and the year so far, and the rows are idempotent                                           |
-| `account`   | `keys`        | `24h`   | an SSH or GPG key changes when somebody changes it, and what matters is its expiry date, not the hour it was noticed                             |
-| `account`   | `outbound`    | `12h`   | stars given and work in other people's repositories move at the speed of a person                                                                |
-| `account`   | `profile`     | `12h`   | packages, gists and social accounts, all of them edited by hand                                                                                  |
-| `account`   | `totals`      | `12h`   | twice a day is plenty for a number that only grows                                                                                              |
-| `audience`  | `forks`       | `12h`   | the whole list fits in one page, and a fork is a rare event                                                                                      |
-| `audience`  | `stars`       | `6h`    | the full stargazer walk happens once; after that the newest hundred ride in one GraphQL query per ten repositories, and the daily star history is one request per repository, usually a free 304 |
-| `audience`  | `traffic`     | `6h`    | the fourteen-day window is rewritten whole each time, so a missed sweep repairs itself on the next one                                           |
-| `ci`        | `actions`     | `15m`   | a workflow run is over in minutes, and its queue time is only worth watching while it is happening                                               |
-| `ci`        | `artifacts`   | `1h`    | artifacts appear with the run that made them and expire on a scale of days                                                                       |
-| `ci`        | `deployments` | `1h`    | the surface a delivery dashboard reads, and the newest page is cheap: one GraphQL point per five repositories                                    |
-| `ci`        | `joblogs`     | `0`     | off until asked for by name: it is text rather than a measurement, it costs a request per failure, and it only makes sense with a log store attached |
-| `collector` | `ratelimit`   | `15m`   | free, and worth having at the resolution of the busiest family                                                                                  |
-| `feeds`     | `activity`    | `30m`   | the repository log holds a hundred entries, which covered twenty-six hours on the busiest repository measured                                    |
-| `feeds`     | `events`      | `30m`   | the feed keeps the last three hundred events of the past thirty days, so this is the size of a window, not a speed                                  |
-| `feeds`     | `notifs`      | `30m`   | GitHub keeps inbox notifications for three months unless they are saved, but each thread shows only its latest move, so this is the size of a window, not a speed |
-| `repos`     | `branches`    | `24h`   | branches are created and deleted all day, but the question the row answers is which are stale right now, which is a daily one                    |
-| `repos`     | `deps`        | `0`     | off until asked for by name: the SBOM is 1.8 MB per repository and has its own budget of a hundred a minute                                       |
-| `repos`     | `inventory`   | `24h`   | four core requests per repository, for settings that change only when somebody changes them                                                      |
-| `repos`     | `policyfiles` | `24h`   | SECURITY.md, CODEOWNERS, dependabot.yml and FUNDING.yml move about once a quarter                                                                |
-| `repos`     | `repo`        | `1h`    | stars, forks, languages and topics move slowly, and this is one request per repository                                                           |
-| `repos`     | `rulesets`    | `24h`   | a ruleset is edited a few times a year, every version keeps its own date, and both requests answer 304 until somebody edits one                  |
-| `repos`     | `settings`    | `6h`    | webhooks, rulesets, environments and deploy keys change only when somebody changes them                                                          |
-| `security`  | `analyses`    | `6h`    | GitHub prunes code scanning analyses, and a repository produces a handful a day                                                                  |
-| `security`  | `security`    | `1h`    | an alert is something to act on today, and the list of open ones is short                                                                        |
-| `work`      | `commits`     | `1h`    | one request per commit, so the cost follows how much was pushed rather than how often this asks                                                  |
-| `work`      | `discussions` | `2h`    | a discussion is answered over hours or days, and few repositories have any                                                                       |
-| `work`      | `issueevents` | `1h`    | the timeline of what moved in two cadences, one GraphQL point a repository, so the hour is how soon a transition is worth seeing                                                            |
-| `work`      | `issues`      | `1h`    | one request per item, so the cost follows how much is open rather than how often this asks                                                       |
-| `work`      | `planning`    | `6h`    | labels and milestones are edited by hand, a few times a week at most                                                                             |
-| `work`      | `stats`       | `12h`   | GitHub recomputes these slowly anyway, so asking more often returns the same numbers                                                             |
+| Group       | Family         | Default | Why that value                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ----------- | -------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `account`   | `account`      | `1h`    | the contribution calendar moves with every contribution and the profile's counts with every follow and star, and a pass is two GraphQL points, one more for each further hundred commit days a repository has in the trailing year, and seven REST requests, of which only the profile is charged, read twice with a token of another account: GitHub all but never answered it with a 304, once in 48 conditional reads, and the six package listings answer one until a package changes |
+| `account`   | `achievements` | `1h`    | the badges on the public profile page, which no API lists, and how far each tiered one is from its next tier; a pass transfers the page, 36 KB and off the budget, and the pull requests merged since the day before for two GraphQL points, so a tier reached in the afternoon shows in the afternoon, and the whole history is walked once a week, 24 MB                                                                                                                                |
+| `account`   | `billing`      | `1h`    | the month in progress moves while continuous integration runs: it had changed at every one of 46 six-hourly reads measured, and a pass is two requests, that month and the one before, of which only the first is charged, one more for each day of the two that the bill charged AI credits or premium requests on, which answers 304 once that day stops moving, and one per organization for its budgets, which answers 304 until one is edited                                        |
+| `account`   | `history`      | `0`     | off until asked for by name: it walks every past year and the year so far, and the rows are idempotent                                                                                                                                                                                                                                                                                                                                                                                    |
+| `account`   | `keys`         | `24h`   | an SSH, SSH signing or GPG key changes when somebody changes it, and what matters is its expiry date, not the hour it was noticed                                                                                                                                                                                                                                                                                                                                                         |
+| `account`   | `orgs`         | `1h`    | members, teams, invitations, seats, apps, secrets and the Actions and security policy are edited by hand, and every part of an organization that has not moved answers 304 at no cost                                                                                                                                                                                                                                                                                                     |
+| `account`   | `outbound`     | `1h`    | stars given, work in other people's repositories, the discussions opened there and the answers accepted there, for about ten GraphQL points a pass, so the hour costs nothing that shows and an answer accepted this afternoon is on the dashboard this afternoon                                                                                                                                                                                                                         |
+| `account`   | `profile`      | `12h`   | the account's and its organizations' packages, gists, social accounts and Copilot agent tasks, all of them made or edited by hand                                                                                                                                                                                                                                                                                                                                                         |
+| `account`   | `totals`       | `1h`    | the lifetime numbers move with every star, fork, merge and push, and a pass is one GraphQL point for the account, one per ten repositories and one per twenty-five archived ones set aside, and one request of the search budget                                                                                                                                                                                                                                                          |
+| `audience`  | `forks`        | `12h`   | the whole list fits in one page, and a fork is a rare event                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `audience`  | `stars`        | `1h`    | a star can land at any hour, and after the one full stargazer walk a pass is one GraphQL point per ten repositories for the newest hundred and one conditional request per repository for the daily history, which answered a free 304 to 184 of 185 measured                                                                                                                                                                                                                             |
+| `audience`  | `traffic`      | `6h`    | the fourteen-day window is rewritten whole each time, so a missed sweep repairs itself on the next one                                                                                                                                                                                                                                                                                                                                                                                    |
+| `ci`        | `actions`      | `15m`   | a workflow run is over in minutes, and its queue time is only worth watching while it is happening                                                                                                                                                                                                                                                                                                                                                                                        |
+| `ci`        | `artifacts`    | `1h`    | artifacts appear with the run that made them and expire on a scale of days                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `ci`        | `deployments`  | `30m`   | the surface a delivery dashboard reads, and a pass is one GraphQL point per repository that has deployed, whose statuses ride along, and one per five that never have, which brought up to four new rows a pass measured, so the half hour costs little                                                                                                                                                                                                                                   |
+| `ci`        | `joblogs`      | `0`     | off until asked for by name: it is text rather than a measurement, it costs a request per failure, and it only makes sense with a log store attached                                                                                                                                                                                                                                                                                                                                      |
+| `collector` | `ratelimit`    | `15m`   | free, and worth having at the resolution of the busiest family                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `feeds`     | `activity`     | `15m`   | the repository log holds a hundred entries, which covered twenty-six hours on the busiest repository measured, and a pass is one or two conditional requests per repository, which answered a free 304 to 2,320 of 2,356 measured                                                                                                                                                                                                                                                         |
+| `feeds`     | `events`       | `15m`   | one core request a pass, and the feed had moved in 43 of 46 half hours measured, so the quarter hour is how soon an event reaches the dashboard; the window, the last three hundred events of the past thirty days, is far wider than that                                                                                                                                                                                                                                                |
+| `feeds`     | `notifs`       | `15m`   | one core request a pass and twenty once a day for the whole inbox, and a thread shows only its latest move, so a move overtaken before the next read is never seen; half the passes measured brought a new row                                                                                                                                                                                                                                                                            |
+| `repos`     | `branches`     | `24h`   | branches are created and deleted all day, but the question the row answers is which are stale right now, which is a daily one; the tags of each repository that is not a fork ride on the same query, at no extra point                                                                                                                                                                                                                                                                   |
+| `repos`     | `deps`         | `0`     | off until asked for by name: the SBOM is 1.8 MB per repository and has its own budget of a hundred a minute                                                                                                                                                                                                                                                                                                                                                                               |
+| `repos`     | `inventory`    | `24h`   | five core requests per repository, one more per environment and one more for each repository with a Pages site, for settings that change only when somebody changes them; the environments' secrets and the Pages site answer a free 304 until they move, and the certificate a Pages site serves is one TLS handshake with each host a pass, through the proxy the environment names for it as the API's requests go, which asks GitHub nothing                                          |
+| `repos`     | `policyfiles`  | `24h`   | SECURITY.md, CODEOWNERS, dependabot.yml and FUNDING.yml move about once a quarter                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `repos`     | `repo`         | `1h`    | stars, forks, languages and topics move slowly, and a pass is five REST requests per repository, most of them a free 304, and two GraphQL points per ten repositories                                                                                                                                                                                                                                                                                                                     |
+| `repos`     | `rulesets`     | `24h`   | a ruleset is edited a few times a year and every version keeps its own date, and a push that walked past a rule stays listed for a month, 17 in the month measured over 83 repositories; every request answers a free 304 until somebody edits a rule or walks past one, the first pass after a restart included, since the ETag cache is kept beside the state file; and each repository's Actions policies, one more conditional request                                                |
+| `repos`     | `settings`     | `6h`    | webhooks, rulesets, environments and deploy keys change only when somebody changes them                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `security`  | `advisories`   | `1h`    | a report waiting in triage is something to act on today, and a list that has not moved answers 304 at no cost                                                                                                                                                                                                                                                                                                                                                                             |
+| `security`  | `analyses`     | `1h`    | GitHub prunes code scanning analyses and every scanned push adds some, and a pass is one conditional request per repository with code scanning, three of them charged in the median pass measured, the refusals of the rest remembered for a day                                                                                                                                                                                                                                          |
+| `security`  | `security`     | `1h`    | an alert is something to act on today, and the list of open ones is short                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `security`  | `reported`     | `1h`    | a maintainer's answer moves a report, and every repository whose list has not moved answers 304 at no cost                                                                                                                                                                                                                                                                                                                                                                                |
+| `work`      | `commits`      | `1h`    | one GraphQL point per repository whose default branch has a commit from the last two cadences, which 38 of 999 answers measured had, one per fifty commits of the last month in each that was pushed to, and one per twenty-five repositories, shared with issues and issueevents, to ask which, so the hour is how soon a push is charted                                                                                                                                                |
+| `work`      | `discussions`  | `1h`    | a discussion is answered over hours or days and few repositories have a forum, and a pass is two GraphQL points for each that does and nothing for the rest                                                                                                                                                                                                                                                                                                                               |
+| `work`      | `issueevents`  | `1h`    | the timeline of what moved in two cadences, one GraphQL point for each repository where an issue or a pull request moved and nothing for the rest, so the hour is how soon a transition is worth seeing                                                                                                                                                                                                                                                                                   |
+| `work`      | `issues`       | `1h`    | one or two GraphQL points per repository whose issues or pull requests moved in two cadences, nothing for the rest, and once a day a point or more for its open items and up to four a page for what moved in the day, so the hour is how soon a review or a merge is charted                                                                                                                                                                                                             |
+| `work`      | `planning`     | `6h`    | labels and milestones are edited by hand, a few times a week at most                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `work`      | `stats`        | `12h`   | GitHub recomputes these slowly anyway, so asking more often returns the same numbers                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 ## The warning when a cadence is faster than the value is worth
 
@@ -124,8 +127,8 @@ numbers, and the reason that number is what it is:
 
 ```text
 level=WARN msg="every.default sets keys to 15m against a built-in 24h, 96 times
-  more often: an SSH or GPG key changes when somebody changes it, and what
-  matters is its expiry date, not the hour it was noticed"
+  more often: an SSH, SSH signing or GPG key changes when somebody changes it,
+  and what matters is its expiry date, not the hour it was noticed"
 level=WARN msg="every.groups.work sets stats to 1h against a built-in 12h, 12
   times more often: GitHub recomputes these slowly anyway, so asking more often
   returns the same numbers"
@@ -136,13 +139,14 @@ group. A line saying "the group `work` is too fast" would name nothing you can
 act on: the reason a cadence is what it is belongs to the family, so the
 warning has to as well.
 
-Four is the threshold because the built-in values are a ladder, `15m` `30m`
-`1h` `2h` `6h` `12h` `24h`, and the widest gap between two neighbouring rungs
-is three, from `2h` to `6h`. Four is therefore the smallest factor no single
-step down that ladder can reach. Moving one rung is a deliberate adjustment
-made by somebody looking at that family and stays quiet; four or more can only
-be a broad layer landing somewhere it was never chosen for, or a number typed
-without reading this table.
+Four is the threshold because the built-in values stand on a ladder, `15m` `30m`
+`1h` `2h` `6h` `12h` `24h`, and the widest gap between two neighbouring rungs is
+three, from `2h` to `6h`. No family ships at `2h` since `discussions` moved to
+the hour, but the rung is still where one step down from `6h` lands. Four is
+therefore the smallest factor no single step down that ladder can reach. Moving
+one rung is a deliberate adjustment made by somebody looking at that family and
+stays quiet; four or more can only be a broad layer landing somewhere it was
+never chosen for, or a number typed without reading this table.
 
 Nothing warns for going slower. This is about waste, not about taste.
 
@@ -160,16 +164,16 @@ Naming any group turns the rest off: their families are never requested and
 their measurements are never written. `ghchronicle -groups` prints the list,
 which is:
 
-| Group       | Families                                                                 |
-| ----------- | ------------------------------------------------------------------------ |
-| `audience`  | `forks`, `stars`, `traffic`                                              |
-| `account`   | `account`, `achievements`, `billing`, `history`, `keys`, `outbound`, `profile`, `totals` |
-| `repos`     | `branches`, `deps`, `inventory`, `policyfiles`, `repo`, `rulesets`, `settings`       |
-| `work`      | `commits`, `discussions`, `issueevents`, `issues`, `planning`, `stats`   |
-| `ci`        | `actions`, `artifacts`, `deployments`, `joblogs`                         |
-| `security`  | `analyses`, `security`                                                   |
-| `feeds`     | `activity`, `events`, `notifs`                                           |
-| `collector` | `ratelimit`                                                              |
+| Group       | Families                                                                                         |
+| ----------- | ------------------------------------------------------------------------------------------------ |
+| `audience`  | `forks`, `stars`, `traffic`                                                                      |
+| `account`   | `account`, `achievements`, `billing`, `history`, `keys`, `orgs`, `outbound`, `profile`, `totals` |
+| `repos`     | `branches`, `deps`, `inventory`, `policyfiles`, `repo`, `rulesets`, `settings`                   |
+| `work`      | `commits`, `discussions`, `issueevents`, `issues`, `planning`, `stats`                           |
+| `ci`        | `actions`, `artifacts`, `deployments`, `joblogs`                                                 |
+| `security`  | `advisories`, `analyses`, `reported`, `security`                                                 |
+| `feeds`     | `activity`, `events`, `notifs`                                                                   |
+| `collector` | `ratelimit`                                                                                      |
 
 The top-level `groups` and `every.groups` are different questions about the
 same eight names: the first decides whether a group is collected at all, the
@@ -204,9 +208,9 @@ filled in later with `-backfill`.
   no rows. The dashboards are generated once, for the full set of metrics, so
   every panel fed by a group you turned off shows that error. It is expected.
   They are a demonstration of what the collector can chart, not a view that
-  reshapes itself around your configuration. PostgreSQL and Elasticsearch
-  behave the same way; Prometheus and Graphite have no schema to miss, so the
-  same panels there read No data instead.
+  reshapes itself around your configuration. PostgreSQL and Elasticsearch behave
+  the same way; Prometheus and Graphite have no schema to miss, so the same
+  panels there read No data instead.
 </Aside>
 
 The dashboard sections are not aligned to the groups either, so a group
@@ -283,6 +287,14 @@ want the loop itself under control, which is almost always a test run. It is
 the only way to turn the loop faster than that one minute floor, because the
 floor exists to survive a mistyped cadence and an explicit heartbeat is not one.
 
+A family is due on the first tick at which its cadence has elapsed, to within
+half a tick. The loop reads the clock a few milliseconds after it wakes, by an
+amount that changes from tick to tick, and without that margin a family whose
+cadence is a whole number of ticks waited one tick more about half the time:
+until 2.6.0, which shipped the fix written for 2.5.2, the quarter hour families
+ran every 24 minutes on average and the hourly ones every 69. Half a tick absorbs that and never lets a family run a
+tick early.
+
 A heartbeat **longer** than the shortest cadence holds that family back, and
 start-up says so:
 
@@ -291,11 +303,79 @@ level=WARN msg="heartbeat is 1h and the shortest cadence is 15m (actions), so
   no family can run more often than every 1h"
 ```
 
+## The slow families take turns
+
+The running service starts one family whose cadence is six hours or more in
+each sweep, or the fewest that still keep every cadence when one cannot
+(below), and leaves any other that is due for the next tick.
+
+Families that run in the same sweep are marked with the same instant in the
+state file, so they come due together again at every cadence, for ever. A group
+like that forms whenever many families are marked at once: a fresh install, a
+`-once` or a backfill run before the service, a family switched on. Until 2.6.0
+the production account's eight daily families ran in the first sweep of the UTC
+day, every day, and its five twelve-hour ones together in one sweep of their
+own. On 2026-09-26 the daily sweep took 294 billable `core` requests and 24.3 MB
+against 17.5 requests for the median sweep, and with the twelve-hour sweep 45
+minutes after it, its hour was eight times the median hour in `core` requests.
+The calendar put them there, not the work.
+
+The family that starts is the one that has been due the longest, counted from
+the later of its last run and the last time the process let it start. The
+second half matters for a family whose every pass fails: a failed pass is not
+marked as run, so by its last run alone it would be the most overdue family on
+every sweep and would take every turn. Counted this way it goes behind the
+others.
+
+A family waits for each of the others at most once, so the worst wait is one
+tick for each other slow family, and only the last of a group that formed waits
+that long. At the quarter-hour tick the built-in cadences give:
+
+| Schedule                                      | Families of 6h or more | Longest wait      |
+| --------------------------------------------- | ---------------------- | ----------------- |
+| the built-in cadences                         | 11                     | 10 ticks, `2h30m` |
+| with `deps` and `history` at `24h`            | 13                     | 12 ticks, `3h`    |
+| with `deps`, `history` and `joblogs` at a day | 14                     | 13 ticks, `3h15m` |
+
+That wait is paid once. Once two families have run in different sweeps they
+come due in different sweeps, and nothing moves them again: a simulated week of
+the thirteen, all due in one sweep at the start, had every family start exactly
+a cadence after its previous start from the first day on.
+
+The log says which family started and which are waiting, so a slow family
+missing from a sweep it was due in is accounted for:
+
+```text
+level=INFO msg="slow families due together take turns" starting=planning
+  waiting=settings,traffic,forks,profile,stats,branches,inventory,keys,policyfiles,rulesets
+```
+
+One a sweep holds while it can keep every cadence, and a configuration with a
+longer tick can have more slow families than that. `every.default: 6h` ticks
+hourly, because nothing in it runs more often, with thirty-four families at
+six hours, and one a sweep would start each of them every thirty-four hours. A
+sweep there starts the fewest that fit, six, and no family waits as long as its
+cadence.
+
+Only the service takes turns. `-once` runs every family that is due, because it
+has no next tick to leave one for: run once a day by a scheduler, it would leave
+it for a day. A backfill, a card and the first sweep of a service that primes
+the [Prometheus exporter](/ghchronicle/sinks/prometheus/#scraping-it) run
+every family whatever the state file says. The primed sweep then records only
+the families that were due, so a restart does not put the others back on one
+instant, and each keeps the turn it had.
+
 ## Making them slower
 
-If the budget is tight, lengthen `artifacts` and then `actions`. They are the
-only two whose cost scales with how busy the repositories are rather than with
-how many there are. See [cost of a sweep](/ghchronicle/api/cost/).
+If `core` is the budget that runs short, lengthen `artifacts` and then
+`actions`, the two largest REST costs, which grow with how busy the
+repositories are. If it is `graphql`, lengthen `issues`, `issueevents` and
+`commits`, which read only the repositories where something moved and so cost
+more the more of them move. They are not the only ones that follow activity
+rather than size: `activity` is charged only for a repository whose log moved,
+and `outbound` a point more for each further hundred of what it reads. See
+[what scales with activity, not with
+size](/ghchronicle/api/cost/#what-scales-with-activity-not-with-size).
 
 The symptom of cadences that are too fast is a warning every sweep:
 
@@ -305,9 +385,10 @@ level=WARN msg="rate limit reserve reached, family skipped" family=actions
 
 ## Cadence is not resolution
 
-Lengthening a cadence does not coarsen the history, because the points are
-dated by the thing that happened rather than by the sweep. Collecting workflow
-runs every hour instead of every fifteen minutes still records each run at the
-second it finished. What a longer cadence risks is missing a window entirely:
-`events`, `notifs` and `activity` are windows rather than speeds, as the table
-above says, and nothing else here is.
+Lengthening a cadence does not coarsen the history, because the points are dated
+by the thing that happened rather than by the sweep. Collecting workflow runs
+every hour instead of every fifteen minutes still records each run at the second
+it finished. What a longer cadence risks is missing a window entirely: `events`
+reads the last three hundred events, `notifs` only the latest move of each
+thread and `activity` the last hundred entries of each repository's log, so
+whatever leaves one of them between two sweeps is gone.

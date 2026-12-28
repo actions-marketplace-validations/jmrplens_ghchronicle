@@ -94,6 +94,55 @@ const panels = countPanels(
 		.panels,
 );
 
+// The panels Prometheus has no answer for: a text panel in its dashboard where
+// the InfluxDB one queries. The dashboards page states the count in its
+// heading, and it said twenty-four, then twenty-five, while the files held
+// twenty-eight and twenty-nine, since nothing read it.
+/** @param {any[]} list @param {Map<string, string>} out @returns {Map<string, string>} */
+const panelTypes = (list, out = new Map()) => {
+	for (const p of list) {
+		if (p.type === "row") panelTypes(p.panels ?? [], out);
+		else out.set(p.title, p.type);
+	}
+	return out;
+};
+/** @param {string} name @returns {Map<string, string>} */
+const typesOf = (name) =>
+	panelTypes(
+		JSON.parse(fs.readFileSync(path.join(dashboardDir, name), "utf8")).panels,
+	);
+const influxTypes = typesOf("ghchronicle-influxdb.json");
+const promUnanswered = [...typesOf("ghchronicle-prometheus.json")].filter(
+	([title, type]) => type === "text" && influxTypes.get(title) !== "text",
+).length;
+
+// The measurements a rename is looked for in, which the upgrading page states
+// in prose: every one identity.json, the tag keys each measurement is written
+// with, gives a full_name tag (migrate.Named).
+const identity = JSON.parse(
+	fs.readFileSync(path.join(repo, "internal/migrate/identity.json"), "utf8"),
+);
+const renamedIn = Object.values(identity).filter((tags) =>
+	tags.includes("full_name"),
+).length;
+
+// And the account-wide measurements whose names of repositories -migrate asks
+// GitHub about. The list is typed in renames.go and held there by a test to
+// what the collectors write, so the page's count is read from the same list.
+const renamesSource = fs.readFileSync(
+	path.join(repo, "internal/migrate/renames.go"),
+	"utf8",
+);
+const accountWideStart = renamesSource.indexOf("var accountWide = []string{");
+if (accountWideStart < 0) {
+	throw new Error("internal/migrate/renames.go no longer declares accountWide");
+}
+const accountWide = [
+	...renamesSource
+		.slice(accountWideStart, renamesSource.indexOf("\n}", accountWideStart))
+		.matchAll(/"([a-z_]+)"/g),
+].length;
+
 const stats = {
 	measurements: measurements.size,
 	families: families.size,
@@ -101,6 +150,9 @@ const stats = {
 	sinks: sinks.size,
 	dashboards: dashboards.length,
 	panels,
+	promUnanswered,
+	renamedIn,
+	accountWide,
 };
 const out = path.join(site, "src/data/stats.json");
 // Two spaces, which is what prettier asks of a JSON file here: a generator
@@ -114,6 +166,9 @@ const latest = JSON.stringify(stats, null, 2) + "\n";
 // captured word against the count above. A page where the number is a numeral
 // imports stats.json instead and is absent from this list.
 //
+// A count past ninety-nine is more than one word in English, so the patterns
+// of a count that can reach it take spaces as well as hyphens.
+//
 // `NUMBER_WORDS` only needs the values currently in play. A count that moves
 // to a word neither language has here fails with a line saying to add it,
 // which is the point: nobody notices a number they were never asked about.
@@ -122,34 +177,129 @@ const NUMBER_WORDS = {
 		5: "five",
 		10: "ten",
 		11: "eleven",
+		26: "twenty-six",
+		27: "twenty-seven",
+		28: "twenty-eight",
+		29: "twenty-nine",
 		34: "thirty-four",
-		93: "ninety-three",
+		36: "thirty-six",
+		37: "thirty-seven",
+		95: "ninety-five",
+		97: "ninety-seven",
+		99: "ninety-nine",
+		100: "one hundred",
+		101: "one hundred and one",
+		102: "one hundred and two",
+		103: "one hundred and three",
+		104: "one hundred and four",
+		105: "one hundred and five",
+		106: "one hundred and six",
+		107: "one hundred and seven",
+		108: "one hundred and eight",
+		109: "one hundred and nine",
+		110: "one hundred and ten",
+		111: "one hundred and eleven",
+		112: "one hundred and twelve",
+		113: "one hundred and thirteen",
+		114: "one hundred and fourteen",
+		115: "one hundred and fifteen",
+		116: "one hundred and sixteen",
+		117: "one hundred and seventeen",
+		118: "one hundred and eighteen",
+		119: "one hundred and nineteen",
 		154: "one hundred and fifty four",
+		156: "one hundred and fifty six",
+		162: "one hundred and sixty two",
+		163: "one hundred and sixty three",
+		164: "one hundred and sixty four",
+		165: "one hundred and sixty five",
+		166: "one hundred and sixty six",
+		167: "one hundred and sixty seven",
+		168: "one hundred and sixty eight",
+		169: "one hundred and sixty nine",
+		170: "one hundred and seventy",
+		171: "one hundred and seventy one",
+		172: "one hundred and seventy two",
+		173: "one hundred and seventy three",
+		174: "one hundred and seventy four",
+		175: "one hundred and seventy five",
+		176: "one hundred and seventy six",
+		177: "one hundred and seventy seven",
+		178: "one hundred and seventy eight",
+		179: "one hundred and seventy nine",
 	},
 	es: {
 		5: "cinco",
 		10: "diez",
 		11: "once",
+		26: "veintiséis",
+		27: "veintisiete",
+		28: "veintiocho",
+		29: "veintinueve",
 		34: "treinta y cuatro",
-		93: "noventa y tres",
+		36: "treinta y seis",
+		37: "treinta y siete",
+		95: "noventa y cinco",
+		97: "noventa y siete",
+		99: "noventa y nueve",
+		100: "cien",
+		// Feminine, since the only counts past a hundred it spells are of medidas.
+		101: "ciento una",
+		102: "ciento dos",
+		103: "ciento tres",
+		104: "ciento cuatro",
+		105: "ciento cinco",
+		106: "ciento seis",
+		107: "ciento siete",
+		108: "ciento ocho",
+		109: "ciento nueve",
+		110: "ciento diez",
+		111: "ciento once",
+		112: "ciento doce",
+		113: "ciento trece",
+		114: "ciento catorce",
+		115: "ciento quince",
+		116: "ciento dieciséis",
+		117: "ciento diecisiete",
+		118: "ciento dieciocho",
+		119: "ciento diecinueve",
 		154: "ciento cincuenta y cuatro",
+		156: "ciento cincuenta y seis",
+		162: "ciento sesenta y dos",
+		163: "ciento sesenta y tres",
+		164: "ciento sesenta y cuatro",
+		165: "ciento sesenta y cinco",
+		166: "ciento sesenta y seis",
+		167: "ciento sesenta y siete",
+		168: "ciento sesenta y ocho",
+		169: "ciento sesenta y nueve",
+		170: "ciento setenta",
+		171: "ciento setenta y uno",
+		172: "ciento setenta y dos",
+		173: "ciento setenta y tres",
+		174: "ciento setenta y cuatro",
+		175: "ciento setenta y cinco",
+		176: "ciento setenta y seis",
+		177: "ciento setenta y siete",
+		178: "ciento setenta y ocho",
+		179: "ciento setenta y nueve",
 	},
 };
 
 const docs = "src/content/docs";
-/** @type {{file: string, locale: "en"|"es", key: keyof typeof stats, pattern: RegExp}[]} */
+/** @type {{file: string, row?: string, locale: "en"|"es", key: keyof typeof stats, pattern: RegExp}[]} */
 const CLAIMS = [
 	{
 		file: "../README.md",
 		locale: "en",
 		key: "measurements",
-		pattern: /^([A-Za-z-]+) measurements across [a-z-]+ families/m,
+		pattern: /^([A-Za-z][A-Za-z -]*?) measurements across [a-z-]+ families/m,
 	},
 	{
 		file: "../README.md",
 		locale: "en",
 		key: "families",
-		pattern: /^[A-Za-z-]+ measurements across ([a-z-]+) families/m,
+		pattern: /^[A-Za-z][A-Za-z -]*? measurements across ([a-z-]+) families/m,
 	},
 	{
 		file: "../README.md",
@@ -167,7 +317,7 @@ const CLAIMS = [
 		file: `${docs}/collectors/index.mdx`,
 		locale: "en",
 		key: "measurements",
-		pattern: /^[A-Za-z-]+ families, ([a-z-]+) measurements\./m,
+		pattern: /^[A-Za-z-]+ families, ([a-z][a-z -]*?) measurements\./m,
 	},
 	{
 		file: `${docs}/es/collectors/index.mdx`,
@@ -185,7 +335,7 @@ const CLAIMS = [
 		file: `${docs}/collectors/measurements.mdx`,
 		locale: "en",
 		key: "measurements",
-		pattern: /^([A-Za-z-]+) measurements\. Each row/m,
+		pattern: /^([A-Za-z][A-Za-z -]*?) measurements\. Each row/m,
 	},
 	{
 		file: `${docs}/es/collectors/measurements.mdx`,
@@ -200,7 +350,8 @@ const CLAIMS = [
 		file: `${docs}/collectors/measurements.mdx`,
 		locale: "en",
 		key: "measurements",
-		pattern: /^([A-Za-z-]+), each link landing on the table it is in\./m,
+		pattern:
+			/^([A-Za-z][A-Za-z -]*?), each link landing on the table it is in\./m,
 	},
 	{
 		file: `${docs}/es/collectors/measurements.mdx`,
@@ -266,11 +417,36 @@ const CLAIMS = [
 			/Diecisiete secciones, ([a-zá-ú\n ]+?) paneles, en los mismos sitios/,
 	},
 	{
+		file: `${docs}/dashboards/panels.mdx`,
+		locale: "en",
+		key: "promUnanswered",
+		pattern: /^## ([A-Za-z-]+) panels have no Prometheus answer at all$/m,
+	},
+	{
+		file: `${docs}/es/dashboards/panels.mdx`,
+		locale: "es",
+		key: "promUnanswered",
+		pattern: /^## ([A-Za-zá-ú-]+) paneles no tienen respuesta en Prometheus$/m,
+	},
+	{
 		file: "../dashboards/README.md",
 		locale: "en",
-		key: "panels",
-		pattern: /^\| `ghchronicle-influxdb\.json` \| (\d+) \|/m,
+		key: "promUnanswered",
+		pattern: /^([A-Za-z-]+) panels have no Prometheus answer at all,/m,
 	},
+	// One row per generated file, each holding its own count. Only the
+	// InfluxDB row used to be checked, and the four below it said 152 while
+	// all five files held 154.
+	...dashboards.map((name) => ({
+		file: "../dashboards/README.md",
+		row: name,
+		locale: "en",
+		key: "panels",
+		pattern: new RegExp(
+			`^\\| \`${name.replaceAll(".", "\\.")}\` \\| (\\d+) \\|`,
+			"m",
+		),
+	})),
 ];
 
 /**
@@ -283,7 +459,9 @@ function staleClaims() {
 		const file = path.join(site, claim.file);
 		const text = fs.readFileSync(file, "utf8");
 		const found = text.match(claim.pattern);
-		const shown = path.relative(repo, file);
+		// A file holding several claims names the one that is stale.
+		const shown =
+			path.relative(repo, file) + (claim.row ? ` (the ${claim.row} row)` : "");
 		if (!found) {
 			problems.push(
 				`${shown} no longer states the ${claim.key} count (looked for ${claim.pattern})`,

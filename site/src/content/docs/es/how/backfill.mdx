@@ -1,6 +1,6 @@
 ---
 title: Relleno histórico
-description: Un recorrido deliberado hasta el final de cada superficie, hasta dónde llega, y las tres cosas que ningún relleno alcanza.
+description: Un recorrido deliberado hasta el final de cada superficie, hasta dónde llega, las tres cosas que ningún relleno alcanza y dos más que GitHub ha anunciado.
 searchTitle: Rellenar la historia de GitHub
 compactTables:
   - Valor
@@ -23,7 +23,7 @@ intenciones opuestas y la herramienta las trata como tales.
 | ---------------------- | ----------------------------------------- | -------------------------------------------------------- |
 | Páginas por colector   | el pequeño valor por defecto del colector | hasta que se acabe la API, o hasta el límite dado        |
 | Al llegar a la reserva | saltar la familia y avisar                | esperar a que la ventana se reinicie y seguir            |
-| Qué familias corren    | las que tienen el intervalo vencido       | todas las activas, diga lo que diga el fichero de estado |
+| Qué familias corren    | las que tienen el intervalo vencido, las lentas [por turnos](/ghchronicle/es/configuration/cadences/#las-familias-lentas-se-turnan) en el servicio | todas las activas, diga lo que diga el fichero de estado |
 | Si se para             | no hay nada que guardar; el siguiente tic barre | un punto de control guarda su sitio, y el mismo comando sigue desde ahí |
 | Con qué frecuencia     | según horario, siempre                    | a propósito, normalmente una vez                         |
 
@@ -121,7 +121,9 @@ ghchronicle -config config.yaml -backfill-status
 
 Lee el punto de control y lo imprime: cuándo empezó el recorrido, cuánto hace
 que anotó algo por última vez, cuántas familias van completas de cuántas, en qué
-familia estaba y por dónde, y la orden que lo continúa. No pregunta nada a
+familia estaba y por dónde, y la orden que lo continúa, con el
+`-backfill-since` y el `-families` con los que empezó. La relectura en curso de
+una migración se imprime después, con lo que escribe y dónde. No pregunta nada a
 GitHub ni escribe nada, así que puede lanzarse con un recorrido en marcha, y no
 necesita token: la credencial está porque una pasada le pregunta a GitHub, y
 esto no le pregunta a nadie. Si no hay ningún recorrido a medias lo dice, y
@@ -190,6 +192,37 @@ por el camino.
 ghchronicle -config config.yaml -backfill -backfill-since 2y
 ```
 
+## Solo algunas familias
+
+```sh
+ghchronicle -config config.yaml -backfill -families discussions,outbound
+```
+
+recorre las familias nombradas y ninguna otra, en todos los almacenes
+configurados. Es lo que necesita un almacén que perdió el historial de una
+familia: borrado a mano, o enviado a través de un Telegraf cuyo almacén se
+despejó, sin recorrer cada otra familia que aún guarda. Los nombres son las
+familias que imprime `-groups`. Uno que no es una familia, y la opción sin
+`-backfill`, se rechazan con 2, como una línea de órdenes que no se entiende;
+una familia que la configuración apaga se rechaza con 1 antes de preguntar
+nada, ni a GitHub ni a los almacenes, incluida la comprobación de migraciones
+del arranque, porque el recorrido no leería nada de ella y acabaría completo.
+
+Su punto de control es el del relleno, y registra las familias que se le
+pidieron, así que un relleno de otras familias, o de todas, lo rechaza y nombra
+la familia que difiere, y `-backfill-status` imprime la línea para retomarlo con
+el mismo `-families`.
+
+### La relectura de una migración
+
+Una migración que despejó un almacén vuelve a leer su historial con un relleno
+propio, la relectura: las familias que escriben lo despejado, escribiendo solo
+eso en los almacenes de los que se despejó; ver [volver a leer el
+historial](/ghchronicle/es/install/upgrading/#volver-a-leer-el-historial).
+Guarda su punto de control junto al del relleno, con `-refill.json` en el
+nombre, así que un relleno en curso y una relectura ni se rechazan ni se pisan,
+y `-backfill-status` imprime los dos.
+
 ## Lánzalo una vez, primero
 
 Una instalación nueva debería lanzar un relleno antes de arrancar el servicio,
@@ -210,7 +243,9 @@ parte. A dos años, _Pull requests merged_ marcaba una quinta parte de lo que
 decía _Pull requests merged, ever_. Estrellas y forks estaban completos, porque
 la primera pasada los recorre hasta el final de todos modos, y también
 releases, despliegues y alertas, porque ninguno de esos repositorios pasaba de
-los cien de cada uno que lee una pasada.
+los cien de cada uno que lee una pasada. Desde 2.12.0 la primera pasada recorre
+también hasta el final los despliegues de cada repositorio, con sus estados,
+pues después una pasada solo lee los cien más recientes.
 
 ## Qué alcanza que una pasada no
 
@@ -228,15 +263,55 @@ los cien de cada uno que lee una pasada.
 - Los repositorios archivados, enteros, diga lo que diga `include_archived`. Su
   historia es la historia de la cuenta y ya no se mueve, que es justo por lo
   que una pasada los deja fuera y por lo que un solo recorrido basta. Los forks
-  quedan como estén configurados. Una pasada sigue escribiendo la única fila
-  que tiene cada repositorio archivado, la fecha en que se archivó: el listado
-  que ya paga dice cuáles, y una consulta por pasada de `totals` dice cuándo.
+  quedan como estén configurados. Lo que sí sigue moviéndose en un repositorio
+  archivado, sus estrellas, sus forks y sus watchers, una pasada lo lee sin
+  relleno: el listado que ya paga dice qué repositorios están archivados, y
+  cada pasada de `totals` pregunta por todos ellos, una consulta por cada
+  veinticinco, por dos filas de cada uno. Una es `gh_repo_archived`, fechada
+  cuando se archivó el repositorio. La otra es su `gh_repo_total`, sellada en
+  la pasada como la de un repositorio recogido, y esa es la fila de la que se
+  leen los totales de estrellas y forks de la cuenta.
 - Todas las pull requests e issues, en páginas de cincuenta, donde una pasada
-  lee lo que cambió desde la pasada anterior y una página entera al día.
+  lee lo que cambió desde la pasada anterior, y una vez al día cada elemento
+  abierto y lo que se movió desde el día anterior.
+- Todas las pull requests e issues que la cuenta abrió en repositorios ajenos
+  y que ya se fusionaron o se cerraron, en páginas de cien ordenadas por
+  cuándo se movió cada una por última vez, donde una pasada lee cada uno de
+  los tres estados cerrados hasta una cadencia antes de la pasada anterior.
+  Eso le basta a una pasada porque fusionar o cerrar sube el elemento arriba
+  del todo, por mucho tiempo que haga que se abrió, y es una página salvo que
+  en ese tiempo se hayan movido más de cien elementos; una pasada que leía una
+  página y ni una más perdía el elemento que cien actualizaciones posteriores,
+  un bot que bloquea hilos viejos o un reetiquetado, habían empujado a la
+  segunda. Las que siguen abiertas no se acotan ni
+  por página ni por fecha: cada pasada las lee todas, porque cada una recibe
+  una fila por cada día que sigue abierta. En la 2.5.1 y anteriores cada una de
+  las cinco búsquedas leía sus cien más recientes y paraba, igual en una
+  pasada que en un relleno.
+
+  GitHub sirve mil resultados de cualquier búsqueda y ni uno más, así que una
+  cuenta que pase de mil en uno de esos estados conserva los mil que se
+  movieron más recientemente. Eso se dice en el log, una vez por recuento, en
+  lugar de dejar que se note en dos paneles que no cuadran:
+
+  ```text
+  level=WARN msg="outbound search read fewer items than it counts, GitHub serves a thousand at most" kind=pull_request state=merged count=2860 read=1000
+  ```
+
 - Todas las páginas de artefactos, de actividad del repositorio y de análisis
   de code scanning, donde una pasada lee cinco, dos y una.
 - Cada release, despliegue y discusión, y cada alerta de Dependabot y de code
   scanning, donde una pasada lee la página más reciente de cada lista.
+- Cada comentario en issues y en discusiones que la cuenta dejó en cualquier
+  sitio, y cada respuesta suya que se aceptó, donde una pasada lee los cien
+  comentarios más recientes de cada tipo y las quinientas respuestas aceptadas
+  más recientes.
+- Cada estrella que dio la cuenta, donde una pasada lee las quinientas más
+  recientes.
+- Las pull requests en coautoría que hay detrás del progreso de Pair
+  Extraordinaire, recorridas sobre toda la vida de la cuenta, donde una pasada
+  suma los días desde la anterior y recorre la historia entera una vez por
+  semana.
 - Todas las páginas de cada lista de stargazers, donde una pasada lee las cien
   estrellas más recientes de un repositorio cuya lista ya recorrió entera una
   vez. Hasta la 2.5.0 un primer recorrido que fallaba se anotaba como hecho, y
@@ -246,11 +321,30 @@ los cien de cada uno que lee una pasada.
   leídos que se movieron y, una vez al día, veinte páginas de cincuenta con los
   leídos.
 - Cada mes de facturación que GitHub todavía responda, hasta tres meses vacíos
-  seguidos, donde una pasada lee dos.
+  seguidos o el mes que GitHub rechace por más antiguo de lo que guarda, donde
+  una pasada lee dos; con ellos los créditos de IA y las peticiones premium por
+  modelo de cada día en que la factura los cobró, donde una pasada solo
+  pregunta por los días de esos dos meses. A partir del 2027-01-01 GitHub sirve
+  la factura solo de los últimos 24 meses, así que un relleno de facturación
+  hecho antes de esa fecha es lo que guarda para siempre lo más antiguo. Las
+  peticiones premium terminaron el 2026-05-31 y ninguna pasada las lee, así que
+  solo un relleno llena `gh_premium_request_usage`, y GitHub guarda dos años:
+  uno hecho antes de noviembre de 2027 más o menos guarda lo más antiguo de esa
+  historia.
 - Las cien entregas de webhook más recientes de cada hook, donde una pasada lee
   treinta.
 - Como mucho 500 logs de jobs fallidos por repositorio, ninguno de hace más de
-  noventa días, si `joblogs` tiene cadencia; una pasada lee como mucho diez.
+  noventa días, si `joblogs` tiene cadencia; una pasada lee los cincuenta más
+  nuevos de su ventana, y los demás no los lee ninguna pasada posterior; una
+  línea del log dice dónde se detuvo.
+
+Dos cosas que una pasada recuerda, un relleno las deja de lado. Un 403 o 404
+que una pasada [recuerda durante un día](/ghchronicle/es/api/#un-rechazo-también-se-recuerda)
+se vuelve a preguntar, porque un relleno no consulta esa memoria. Y lee el
+[fichero de caché](/ghchronicle/es/configuration/#la-caché-que-hay-a-su-lado)
+que hay junto al de estado pero no escribe nada en él: las páginas que recorre
+son unas que ninguna pasada pide, y guardadas allí echarían las de las pasadas,
+así que un servicio arrancado después empezaría más frío de lo que se paró.
 
 ## Qué no enciende
 
@@ -280,14 +374,29 @@ Ambos se descubrieron ejecutándolo, no leyendo documentación.
 sin más y pagina por cursor, así que el recorrido de alertas está escrito contra
 cursores.
 
-**La pasarela de GraphQL se rinde con cien pull requests.** Pedir cien pull
-requests con sus revisiones en una consulta responde un **502 en HTML** al cabo
-de unos diez segundos. El recorrido de pull requests parte su página por la
-mitad y reintenta sobre el mismo cursor, en silencio: los colectores no llevan
-registrador, así que un relleno de un repositorio activo lo muestra solo como
-una familia más lenta, nunca como una línea.
+**La pasarela de GraphQL se rinde con cien pull requests, y con cincuenta
+commits.** Pedir cien pull requests con sus revisiones en una consulta responde
+un **502 en HTML** al cabo de unos diez segundos, y lo mismo pedir cincuenta
+commits de un repositorio activo con las comprobaciones que lleva cada uno:
+doce páginas de los recorridos de commits del propio autor se toparon con él,
+en seis repositorios. Ambos recorridos parten su página por la mitad y
+reintentan sobre el mismo cursor, en silencio: ninguno de los dos colectores
+lleva registrador, así que un relleno de un repositorio activo lo muestra solo
+como una familia más lenta, nunca como una línea. La página se parte mientras
+sea mayor que diez, así que cincuenta se vuelve a pedir con veinticinco, doce y
+seis. Una página con la que la pasarela aún se rinde en ese tamaño más pequeño,
+y un tiempo límite en cualquier recorrido sin página más pequeña que pedir, es
+un fallo: se escriben las filas leídas antes, la línea `collector failed` dice
+que la consulta es demasiado grande para una sola petición, y el repositorio no
+se anota en el punto de control, así que al reanudar se vuelve a recorrer.
+Hasta 2.6.3 el recorrido de commits tomaba el tiempo límite por el final del
+historial y anotaba el repositorio como recorrido. Solo esa respuesta parte la
+página: un `503`, o un `502` que vuelve antes de diez segundos, no es una
+consulta con la que a la pasarela se le acabó el tiempo, y [el cliente la vuelve a preguntar una vez
+más](/ghchronicle/es/api/#una-respuesta-que-github-no-pudo-terminar-se-pregunta-una-vez-más)
+con el mismo tamaño.
 
-<Aside type="caution" title="Tres cosas no se pueden rellenar a ningún precio">
+<Aside type="caution" title="Tres cosas no se pueden rellenar a ningún precio, y otras dos pronto tampoco">
 Ninguna espera cambia esto, y son la razón de que el proyecto exista.
 
 - **El feed de eventos guarda trescientos eventos**, y ninguno de hace más de
@@ -303,6 +412,18 @@ Ninguna espera cambia esto, y son la razón de que el proyecto exista.
   las propias ejecuciones: noventa días por omisión, como mucho noventa en un
   repositorio público y hasta cuatrocientos en uno privado, así que un relleno
   posterior a esa fecha solo llega tan atrás como ese ajuste.
+- **Una alerta de Dependabot cerrada hace dos años o más pasará al archivo**,
+  fuera de la lista y de la API, como GitHub anunció desde el 25 de septiembre
+  de 2026. Todavía no se ve: el 2026-12-14 una alerta de aquí corregida en
+  noviembre de 2022 seguía listándose y leyéndose, así que un relleno lanzado
+  ahora todavía la lee. Las alertas abiertas y las cerradas hace menos de dos
+  años se quedan; un administrador puede descargar el archivo como CSV, que
+  ghchronicle no lee. GitHub ha anunciado la misma política para los demás
+  tipos de alerta, cada uno con sesenta días de aviso.
+- **El informe de uso de facturación sirve los últimos 24 meses** desde el 1 de
+  enero de 2027, como ya hace el informe de créditos de IA. Un relleno de
+  `billing` lanzado antes conserva cualquier mes más antiguo que GitHub todavía
+  responda.
 
 </Aside>
 

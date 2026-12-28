@@ -73,7 +73,9 @@ func TestOnlyNothingHereIsSkippableInGraphQL(t *testing.T) {
 		{"no error at all", nil, false},
 		{"a feature switched off", &ghapi.UnavailableError{Path: "/x", Status: 404}, true},
 		{"a statistic still being computed", &ghapi.NotReadyError{Path: "/x"}, true},
-		{"a query the gateway gave up on", &ghapi.TooLargeError{Status: 502}, true},
+		// A request too large, not an answer: read as nothing here, it ended
+		// walks as though their data had run out and reported success.
+		{"a query the gateway gave up on", &ghapi.TooLargeError{Status: 502}, false},
 		{"a repository renamed away", errors.New("graphql: NOT_FOUND: Could not resolve to a Repository"), true},
 		{"a repository no longer visible", errors.New("graphql: FORBIDDEN: Resource not accessible"), true},
 		{"a spent budget in the errors array", errors.New("graphql: RATE_LIMITED: API rate limit exceeded"), false},
@@ -134,25 +136,23 @@ func TestPagesStopAtAnEmptyPageAndReportARealFailure(t *testing.T) {
 func TestTheSBOMIsAPhotographOfTheDay(t *testing.T) {
 	t.Parallel()
 	f := newFixtureServer(t)
-	f.handle("/repos/octocat/hello-world/dependency-graph/sbom", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"sbom": map[string]any{"packages": []any{
-			// No license at all, which counts with NOASSERTION as a blind spot.
-			map[string]any{
-				"name": "left-pad", "licenseConcluded": "",
-				"externalRefs": []any{map[string]any{"referenceLocator": "pkg:npm/left-pad@1.3.0"}},
-			},
-			// A purl with no namespace separator names its ecosystem whole.
-			map[string]any{
-				"name": "blob", "licenseConcluded": "MIT",
-				"externalRefs": []any{map[string]any{"referenceLocator": "pkg:generic"}},
-			},
-			// A reference that is not a purl says nothing about an ecosystem.
-			map[string]any{
-				"name": "vendored", "licenseConcluded": "MIT",
-				"externalRefs": []any{map[string]any{"referenceLocator": "https://example.com/vendored.tar.gz"}},
-			},
-		}}})
-	})
+	sbomRoutes(f, 0,
+		// No license at all, which counts with NOASSERTION as a blind spot.
+		map[string]any{
+			"name": "left-pad", "licenseConcluded": "",
+			"externalRefs": []any{map[string]any{"referenceLocator": "pkg:npm/left-pad@1.3.0"}},
+		},
+		// A purl with no namespace separator names its ecosystem whole.
+		map[string]any{
+			"name": "blob", "licenseConcluded": "MIT",
+			"externalRefs": []any{map[string]any{"referenceLocator": "pkg:generic"}},
+		},
+		// A reference that is not a purl says nothing about an ecosystem.
+		map[string]any{
+			"name": "vendored", "licenseConcluded": "MIT",
+			"externalRefs": []any{map[string]any{"referenceLocator": "https://example.com/vendored.tar.gz"}},
+		},
+	)
 
 	// The head is given, so nothing asks the default branch for it.
 	d := &Dependencies{Head: "head1234", SBOM: true}
@@ -187,7 +187,6 @@ func TestDependenciesReportWhatBrokeAndSkipWhatIsOff(t *testing.T) {
 	t.Parallel()
 	const (
 		head    = "/repos/octocat/hello-world/commits/HEAD"
-		sbom    = "/repos/octocat/hello-world/dependency-graph/sbom"
 		compare = "/repos/octocat/hello-world/dependency-graph/compare/base9876...head1234"
 	)
 	for _, tc := range []struct {
@@ -196,11 +195,11 @@ func TestDependenciesReportWhatBrokeAndSkipWhatIsOff(t *testing.T) {
 		wantErr bool
 	}{
 		{"the default branch fails", func(f *fixtureServer) { reposFail(f, head) }, true},
-		{"the SBOM fails", func(f *fixtureServer) { headRoute(f); reposFail(f, sbom) }, true},
+		{"the SBOM fails", func(f *fixtureServer) { headRoute(f); reposFail(f, sbomGenerate) }, true},
 		{"the compare fails", func(f *fixtureServer) { headRoute(f); reposFail(f, compare) }, true},
 		{"the compare is off", func(f *fixtureServer) {
 			headRoute(f)
-			f.status(sbom, http.StatusNotFound, "Not Found")
+			f.status(sbomGenerate, http.StatusNotFound, "Not Found")
 			f.status(compare, http.StatusForbidden, "Dependency graph is disabled")
 		}, false},
 	} {
@@ -224,20 +223,18 @@ func TestDependenciesWithABaseAndNoHeadStillPhotograph(t *testing.T) {
 	t.Parallel()
 	f := newFixtureServer(t)
 	f.status("/repos/octocat/hello-world/commits/HEAD", http.StatusNotFound, "Not Found")
-	f.handle("/repos/octocat/hello-world/dependency-graph/sbom", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"sbom": map[string]any{"packages": []any{
-			map[string]any{
-				"name": "left-pad", "licenseConcluded": "MIT",
-				"externalRefs": []any{map[string]any{"referenceLocator": "pkg:npm/left-pad@1.3.0"}},
-			},
-		}}})
-	})
+	sbomRoutes(f, 0,
+		map[string]any{
+			"name": "left-pad", "licenseConcluded": "MIT",
+			"externalRefs": []any{map[string]any{"referenceLocator": "pkg:npm/left-pad@1.3.0"}},
+		},
+	)
 	d := &Dependencies{Base: "base9876", SBOM: true}
 	points, err := d.Collect(ctx(t), f.Client, testRepo, testNow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(f.calls("/repos/octocat/hello-world/dependency-graph/sbom")); n != 1 {
+	if n := len(f.calls(sbomGenerate)); n != 1 {
 		t.Errorf("%d SBOM reads, want the photograph", n)
 	}
 	if got := byMeasurement(points)["gh_dependency_change"]; len(got) != 0 {
@@ -297,6 +294,10 @@ func TestDiscoverReadsTwentyFullPagesAndNoMore(t *testing.T) {
 		_, _ = w.Write(repeat(t, "user_repos.json", "", 100, func(i int, row map[string]any) {
 			row["name"] = fmt.Sprintf("p%s-r%d", page, i)
 			row["full_name"] = fmt.Sprintf("octocat/p%s-r%d", page, i)
+			// An id of its own, as GitHub gives every repository: one
+			// shared would be one repository listed two thousand times.
+			pageNumber, _ := strconv.Atoi(page)
+			row["id"] = pageNumber*1000 + i
 		}))
 	})
 	got, err := Discover(ctx(t), f.Client, &Filter{User: "octocat"})
@@ -331,6 +332,7 @@ func TestDiscoverReportsABrokenListingWithWhatItRead(t *testing.T) {
 		_, _ = w.Write(repeat(t, "user_repos.json", "", 100, func(i int, row map[string]any) {
 			row["name"] = fmt.Sprintf("r%d", i)
 			row["full_name"] = fmt.Sprintf("octocat/r%d", i)
+			row["id"] = 1000 + i
 		}))
 	})
 	got, err := Discover(ctx(t), f.Client, &Filter{User: "octocat"})
@@ -869,13 +871,30 @@ func TestRulesetHistoryReportsWhatBroke(t *testing.T) {
 	f := newFixtureServer(t)
 	f.file("/repos/octocat/hello-world/rulesets", "rulesets.json")
 	f.file("/repos/octocat/hello-world/rulesets/21/history", "ruleset_history.json")
+	for _, v := range rulesetVersions[rulesetHistoryPath] {
+		f.file(rulesetHistoryPath+"/"+v, "ruleset_version_"+v+".json")
+	}
 	reposFail(f, "/repos/octocat/hello-world/rulesets/22/history")
 	points, err := RulesetHistory{}.Collect(ctx(t), f.Client, testRepo, testNow)
 	if err == nil {
 		t.Fatal("a 500 on one ruleset's history was not reported")
 	}
 	if got := len(byMeasurement(points)["gh_ruleset_version"]); got != 3 {
-		t.Errorf("kept %d versions, want the 3 of the history read before the failure", got)
+		t.Errorf("kept %d versions, want the 3 of the history that answered", got)
+	}
+
+	// The first ruleset's history failing leaves the second's still read.
+	g := newFixtureServer(t)
+	g.file("/repos/octocat/hello-world/rulesets", "rulesets.json")
+	reposFail(g, "/repos/octocat/hello-world/rulesets/21/history")
+	g.file(tagHistoryPath, "ruleset_history_single.json")
+	g.file(tagHistoryPath+"/49010001", "ruleset_version_49010001.json")
+	points, err = RulesetHistory{}.Collect(ctx(t), g.Client, testRepo, testNow)
+	if err == nil {
+		t.Fatal("a 500 on the first ruleset's history was not reported")
+	}
+	if got := len(byMeasurement(points)["gh_ruleset_version"]); got != 1 {
+		t.Errorf("kept %d versions, want the one of the ruleset after the failure", got)
 	}
 }
 
@@ -895,37 +914,43 @@ func reposDependabotPage(t *testing.T, w http.ResponseWriter, n int, cursor stri
 // TestTheDependabotWalkEndsOnEachOfItsFourSignals pins every way the cursor
 // walk stops: a full page with no cursor, a short page with one, a page past
 // the backfill bound, and the walk's own cap. Each case is a full walk made
-// to look like it should go on, so only the one signal can end it.
+// to look like it should go on, so only the one signal can end it. The first
+// two are the end of the list; the last two leave alerts behind, which is
+// what sends the open counts to the open alerts alone.
 func TestTheDependabotWalkEndsOnEachOfItsFourSignals(t *testing.T) {
 	t.Parallel()
+	const path = "/repos/octocat/hello-world/dependabot/alerts"
 	old := testNow.AddDate(0, 0, -30)
 	for _, tc := range []struct {
-		name  string
-		walk  Walk
-		serve func(w http.ResponseWriter)
-		calls int
+		name        string
+		walk        Walk
+		serve       func(w http.ResponseWriter)
+		calls, open int
 	}{
 		{"a full page without a cursor", Walk{Pages: 3}, func(w http.ResponseWriter) {
 			reposDependabotPage(t, w, 100, "", old)
-		}, 1},
+		}, 1, 0},
 		{"a short page with a cursor", Walk{Pages: 3}, func(w http.ResponseWriter) {
 			reposDependabotPage(t, w, 5, "cursor-2", old)
-		}, 1},
+		}, 1, 0},
 		{"a full page past the bound", Walk{Pages: 3, Since: testNow.AddDate(0, 0, -7)}, func(w http.ResponseWriter) {
 			reposDependabotPage(t, w, 100, "cursor-2", old)
-		}, 1},
+		}, 1, 1},
 		{"the cap", Walk{Pages: 2}, func(w http.ResponseWriter) {
 			reposDependabotPage(t, w, 100, "cursor-2", old)
-		}, 2},
+		}, 2, 1},
 	} {
 		f := newFixtureServer(t)
-		f.handle("/repos/octocat/hello-world/dependabot/alerts", func(w http.ResponseWriter, _ *http.Request) { tc.serve(w) })
+		f.handle(path, listOnly(func(w http.ResponseWriter, _ *http.Request) { tc.serve(w) }))
 		points, err := Security{Walk: tc.walk}.Collect(ctx(t), f.Client, testRepo, testNow)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		if n := len(f.calls("/repos/octocat/hello-world/dependabot/alerts")); n != tc.calls {
+		if n := len(listCalls(f, path)); n != tc.calls {
 			t.Errorf("%s: made %d Dependabot calls, want %d", tc.name, n, tc.calls)
+		}
+		if n := len(openCalls(f, path)); n != tc.open {
+			t.Errorf("%s: asked for the open alerts %d times, want %d", tc.name, n, tc.open)
 		}
 		dep := find(t, points, "gh_security_feature", map[string]string{"feature": "dependabot"})
 		if dep.Fields["enabled"] != true {
@@ -966,6 +991,13 @@ func TestAlertWalksKeepWhatWasReadAtThePaginationCeiling(t *testing.T) {
 			t.Errorf("%s = %v, want enabled with the 100 alerts of the page before the ceiling", feature, p.Fields)
 		}
 	}
+	// The end of the data is the end of the list, so there is nothing past
+	// it for the open alerts to be read from.
+	for _, path := range []string{"/repos/octocat/hello-world/dependabot/alerts", "/repos/octocat/hello-world/code-scanning/alerts"} {
+		if n := len(listCalls(f, path)); n != len(f.calls(path)) {
+			t.Errorf("%s: %d of %d requests were not for the list itself", path, len(f.calls(path))-n, len(f.calls(path)))
+		}
+	}
 }
 
 // TestTheCodeScanningWalkReadsPastAFullPageUpToItsCap pins that a full page of
@@ -977,7 +1009,7 @@ func TestTheCodeScanningWalkReadsPastAFullPageUpToItsCap(t *testing.T) {
 	serve := func(t *testing.T, sizes map[string]int) *fixtureServer {
 		t.Helper()
 		f := newFixtureServer(t)
-		f.handle(path, func(w http.ResponseWriter, r *http.Request) {
+		f.handle(path, listOnly(func(w http.ResponseWriter, r *http.Request) {
 			page := r.URL.Query().Get("page")
 			n, ok := sizes[page]
 			if !ok {
@@ -987,7 +1019,7 @@ func TestTheCodeScanningWalkReadsPastAFullPageUpToItsCap(t *testing.T) {
 			_, _ = w.Write(repeat(t, "code_scanning_alerts.json", "", n, func(i int, row map[string]any) {
 				row["number"] = number*1000 + i
 			}))
-		})
+		}))
 		return f
 	}
 
@@ -1007,8 +1039,12 @@ func TestTheCodeScanningWalkReadsPastAFullPageUpToItsCap(t *testing.T) {
 	if _, cappedErr := (Security{Walk: Walk{Pages: 2}}).Collect(ctx(t), capped.Client, testRepo, testNow); cappedErr != nil {
 		t.Fatal(cappedErr)
 	}
-	if got := reposPagesAsked(capped, path); !slices.Equal(got, []string{"1", "2"}) {
-		t.Errorf("asked for pages %v, want the two the cap allows", got)
+	var asked []string
+	for _, r := range listCalls(capped, path) {
+		asked = append(asked, r.Query["page"])
+	}
+	if !slices.Equal(asked, []string{"1", "2"}) {
+		t.Errorf("asked for pages %v, want the two the cap allows", asked)
 	}
 
 	broken := newFixtureServer(t)
@@ -1028,14 +1064,14 @@ func TestADependabotAlertClosesOneOfThreeWays(t *testing.T) {
 	at := func(days int) *time.Time { v := created.AddDate(0, 0, days); return &v }
 	for _, tc := range []struct {
 		name    string
-		row     dependabotRow
+		row     DependabotAlert
 		resolve int // days to resolve, or -1 for an open alert
 	}{
-		{"open", dependabotRow{}, -1},
-		{"fixed", dependabotRow{FixedAt: at(2)}, 2},
-		{"dismissed", dependabotRow{DismissedAt: at(3)}, 3},
-		{"auto dismissed", dependabotRow{AutoDismissedAt: at(4)}, 4},
-		{"fixed after a dismissal was undone", dependabotRow{FixedAt: at(5), DismissedAt: at(1)}, 5},
+		{"open", DependabotAlert{}, -1},
+		{"fixed", DependabotAlert{FixedAt: at(2)}, 2},
+		{"dismissed", DependabotAlert{DismissedAt: at(3)}, 3},
+		{"auto dismissed", DependabotAlert{AutoDismissedAt: at(4)}, 4},
+		{"fixed after a dismissal was undone", DependabotAlert{FixedAt: at(5), DismissedAt: at(1)}, 5},
 	} {
 		tc.row.CreatedAt = created
 		f := dependabotAlertFields(&tc.row)
@@ -1056,11 +1092,11 @@ func TestADependabotAlertClosesOneOfThreeWays(t *testing.T) {
 // written zero reads as "less likely to be exploited than anything known".
 func TestAZeroEPSSPercentileIsNotAPercentile(t *testing.T) {
 	t.Parallel()
-	var none dependabotRow
+	var none DependabotAlert
 	if f := dependabotAlertFields(&none); hasField(sink.Point{Fields: f}, "epss_percentile") {
 		t.Errorf("a zero percentile was written: %v", f["epss_percentile"])
 	}
-	var scored dependabotRow
+	var scored DependabotAlert
 	scored.SecurityAdvisory.EPSS.Percentile = 0.2
 	if f := dependabotAlertFields(&scored); f["epss_percentile"] != 0.2 {
 		t.Errorf("epss_percentile = %v, want 0.2", f["epss_percentile"])
@@ -1125,8 +1161,10 @@ func TestTheAnalysesWalkEndsAtItsCapAnEmptyPageOrTheBound(t *testing.T) {
 	if got := reposPagesAsked(capped, path); !slices.Equal(got, []string{"1", "2", "3"}) {
 		t.Errorf("asked for pages %v, want 1, 2 and 3", got)
 	}
-	if len(points) != 300 {
-		t.Errorf("got %d analyses, want the 300 of three full pages", len(points))
+	// The cap ended the walk on a full page, so the oldest second, which
+	// the fourth page may go on, is left to a deeper read (withoutEdge).
+	if len(points) != 299 {
+		t.Errorf("got %d analyses, want the 300 of three full pages less the oldest second", len(points))
 	}
 
 	ended := newFixtureServer(t)
@@ -1159,8 +1197,9 @@ func TestTheAnalysesWalkEndsAtItsCapAnEmptyPageOrTheBound(t *testing.T) {
 	broken := newFixtureServer(t)
 	reposAnalysisPages(t, broken, 1, func(w http.ResponseWriter) { w.WriteHeader(http.StatusInternalServerError) })
 	points, err = Analyses{Walk: Walk{Pages: 3}}.Collect(ctx(t), broken.Client, testRepo, testNow)
-	if err == nil || len(points) != 100 {
-		t.Errorf("after a 500: %d analyses, err %v; want the 100 read and the error", len(points), err)
+	if err == nil || len(points) != 99 {
+		t.Errorf("after a 500: %d analyses, err %v; want the 100 read less the oldest second, and the error",
+			len(points), err)
 	}
 }
 
@@ -1279,7 +1318,9 @@ func TestStargazersReportWhatBrokeAndSkipWhatIsGone(t *testing.T) {
 	}{
 		{"an increment whose last page is gone", false, http.StatusNotFound, false, 2},
 		{"a full walk whose second page is gone", true, http.StatusNotFound, false, 2},
-		{"a full walk whose second page fails", true, http.StatusInternalServerError, true, 2},
+		// Three: a 500 is asked once more by the client before the walk
+		// hears about it.
+		{"a full walk whose second page fails", true, http.StatusInternalServerError, true, 3},
 	} {
 		f := newFixtureServer(t)
 		f.handle(path, func(w http.ResponseWriter, r *http.Request) {
@@ -1310,7 +1351,7 @@ func TestStargazersReportWhatBrokeAndSkipWhatIsGone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(points) != 1 || points[0].Tags["user"] != "alice" {
+	if len(points) != 1 || points[0].Fields["stargazer"] != "alice" {
 		t.Errorf("got %d stars, want only alice's, the one with a date", len(points))
 	}
 }

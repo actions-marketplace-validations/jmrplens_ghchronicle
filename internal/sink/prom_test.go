@@ -3,9 +3,11 @@ package sink
 import (
 	"bufio"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -95,6 +97,39 @@ func TestPromForgetsASeriesNobodyWrites(t *testing.T) {
 	}
 }
 
+// TestPromServesARenamedContributorUnderItsNewestLogin pins what the Outside
+// contributors panel's Prometheus description says: the login is a label of
+// a reading kept, a value of the series and not its key, so a contributor
+// renamed between two sweeps replaces its one series rather than opening a
+// second beside it, as the stores that keep rows key the row by the id.
+func TestPromServesARenamedContributorUnderItsNewestLogin(t *testing.T) {
+	t.Parallel()
+	day := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	listed := func(login string, at time.Time) Point {
+		return Point{
+			Measurement: "gh_contributor",
+			Tags: map[string]string{
+				"owner": "octocat", "repo": "hello-world", "full_name": "octocat/hello-world", "contributor": "7",
+			},
+			Fields: map[string]any{
+				"contributors": 1, "contributions": 3, "login": login, "bot": false, "own": false,
+			},
+			Time: at,
+		}
+	}
+	p := NewProm("127.0.0.1:0", "")
+	if _, err := p.Write(t.Context(), []Point{listed("before", day)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Write(t.Context(), []Point{listed("after", day.AddDate(0, 0, 1))}); err != nil {
+		t.Fatal(err)
+	}
+	got := exposition(t, p)
+	if strings.Contains(got, `login="before"`) || strings.Count(got, `login="after"`) != 4 {
+		t.Errorf("exposition =\n%s\nwant the contributor once in each of its four metrics, under its newest login", got)
+	}
+}
+
 // TestPromServesOverHTTP starts the exporter on a real port, serves the page at
 // its path and redirects everything else there, and stops.
 func TestPromServesOverHTTP(t *testing.T) {
@@ -181,6 +216,55 @@ func TestNumericReadsEveryShapeAFieldHolds(t *testing.T) {
 	}
 	if _, ok := numeric("12"); ok {
 		t.Error("numeric read a string as a number")
+	}
+}
+
+// TestIntFieldReadsACountAndRefusesWhatNoIntHolds covers the shapes numeric
+// reads, read whole: an int64 exactly, where the float64 numeric passes it
+// through would round 2^62+1, and a float truncated, while a float no int64
+// holds is refused instead of left to the platform. 2^63 is refused and -2^63
+// read, which is where the float64 range of an int64 ends on each side.
+func TestIntFieldReadsACountAndRefusesWhatNoIntHolds(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		in   any
+		want int64
+		ok   bool
+	}{
+		{7, 7, true},
+		{int64(1)<<62 + 1, 1<<62 + 1, true},
+		{3.0, 3, true},
+		{2.9, 2, true},
+		{-2.9, -2, true},
+		{-0x1p63, math.MinInt64, true},
+		{0x1p63, 0, false},
+		{1e19, 0, false},
+		{-1e19, 0, false},
+		{math.Inf(1), 0, false},
+		{math.Inf(-1), 0, false},
+		{math.NaN(), 0, false},
+		{true, 1, true},
+		{false, 0, true},
+		{"7", 0, false},
+		{nil, 0, false},
+	}
+	for _, tc := range cases {
+		if got, ok := Int64Field(tc.in); got != tc.want || ok != tc.ok {
+			t.Errorf("Int64Field(%#v) = %v, %v, want %v, %v", tc.in, got, ok, tc.want, tc.ok)
+		}
+		// On a 64-bit build an int holds every int64, and IntField agrees
+		// with Int64Field.
+		if strconv.IntSize == 64 {
+			if got, ok := IntField(tc.in); int64(got) != tc.want || ok != tc.ok {
+				t.Errorf("IntField(%#v) = %v, %v, want %v, %v", tc.in, got, ok, tc.want, tc.ok)
+			}
+		}
+	}
+	// Where an int is 32 bits, what passes it is refused, not wrapped.
+	beyond := int64(math.MaxInt32) + 1
+	got, ok := IntField(beyond)
+	if want := strconv.IntSize == 64; ok != want {
+		t.Errorf("IntField(%d) = %v, %v on a %d-bit int, want ok %v", beyond, got, ok, strconv.IntSize, want)
 	}
 }
 

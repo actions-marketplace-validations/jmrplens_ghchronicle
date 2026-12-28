@@ -13,12 +13,24 @@ Pick a stack, put two lines in a `.env` file beside it, and start it.
   store="Store"
   grafana="Bring Grafana, with the dashboard already in it"
   none="None, the collector on its own"
-  hint="Every combination here is brought up against the real images before a release."
+  hint="Every combination here is written by one generator, and CI fails when a file no longer matches it."
 />
 
 ```sh
 docker compose up -d
 ```
+
+The stack's `state` volume keeps the state and the cache from one start to the
+next, and it is the collector's to write from the first: the image carries the
+directory it is mounted on, owned by the uid the collector runs as, and Docker
+gives a new volume that owner. See [what has to be
+writable](#what-has-to-be-writable).
+
+The first sweep runs every family, since nothing has run yet, except that the
+collector starts one family of six hours or more a sweep: `traffic`, `stats`,
+`forks` and the rest of the eleven reach the store over the first two and a
+half hours, and only the first time. See [the slow families take
+turns](/ghchronicle/configuration/cadences/#the-slow-families-take-turns).
 
 With Grafana it is on `http://localhost:3000`, user `admin`,
 password `ghchronicle` unless you set `GRAFANA_PASSWORD`. The dashboard is
@@ -32,10 +44,17 @@ The rest of this page is the image itself, for a reader running it another way.
 ```sh
 docker run -d --name ghchronicle \
   -v /etc/ghchronicle/config.yaml:/config.yaml:ro \
+  -v ghchronicle-state:/var/lib/ghchronicle \
   -e GITHUB_TOKEN -e INFLUX_TOKEN \
   -p 9605:9605 \
   ghcr.io/jmrplens/ghchronicle -config /config.yaml
 ```
+
+With `state_file: /var/lib/ghchronicle/state.json` in the configuration, which
+is where the example configuration puts it. The volume is what keeps the state
+and the cache across a new container, and Docker creates it on first use,
+owned by uid 65532 like the directory it is mounted on; [what has to be
+writable](#what-has-to-be-writable) says why each is needed.
 
 ## The image
 
@@ -90,29 +109,61 @@ signature at all, so for them that answer is the true one.
 
 ## What has to be writable
 
-The config file is mounted read-only. Four things are not:
+The config file is mounted read-only. Six things are not:
 
-| Path                | Needed for                                                                                 |
-| ------------------- | ------------------------------------------------------------------------------------------- |
-| `state_file`        | Always. Without a persistent path the stargazer walk repeats on every restart              |
-| `sinks.dedupe_file` | Always. The write ledger, which defaults to sitting beside the state file                  |
-| `sinks.file.path`   | Only with the file sink                                                                    |
-| `log.file`          | Only with a log file configured                                                            |
+| Path                | Needed for                                                                        |
+| ------------------- | --------------------------------------------------------------------------------- |
+| `state_file`        | Always. Without a persistent path the stargazer walk repeats on every restart     |
+| `<name>-cache.bin`  | Always. The cache, which sits beside the state file and has no setting of its own |
+| `sinks.dedupe_file` | Every run that writes to a sink that keeps it, and the `.lock` beside it          |
+| `<name>-lock`       | The long-running service, which holds it while it runs, and `-migrate -yes`       |
+| `sinks.file.path`   | Only with the file sink                                                           |
+| `log.file`          | Only with a log file configured                                                   |
 
-Both of the first two live in the same directory by default, so one mounted
-volume covers them. Mounting only the state file loses the ledger on every
-restart, and every restart then costs a whole sweep of rewriting, which is the
-one thing the ledger exists to prevent:
-[only what changed is written](/ghchronicle/sinks/#only-what-changed-is-written).
+The first three live in the same directory by default, and so does the lock,
+so one mounted directory covers them, and it has to be a directory. Each of the three is
+written beside itself and renamed into place, so a reader never sees half a
+file, and a file mounted on its own cannot be renamed over: measured with the
+2.6.1 image built from its Dockerfile, a state file bind-mounted alone was
+never saved, and every sweep said so.
 
-```sh
-docker volume create ghchronicle-state
-docker run -d --name ghchronicle \
-  -v /etc/ghchronicle/config.yaml:/config.yaml:ro \
-  -v ghchronicle-state:/var/lib/ghchronicle \
-  -e GITHUB_TOKEN \
-  ghcr.io/jmrplens/ghchronicle -config /config.yaml
+```text
+level=WARN msg="state not saved" err="rename /var/lib/ghchronicle/state.json.tmp /var/lib/ghchronicle/state.json: device or resource busy"
 ```
+
+A directory the collector cannot write gives the same warning, with the error
+that fits, and one for the cache beside it:
+
+```text
+level=WARN msg="state not saved" err="open /var/lib/ghchronicle/state.json.tmp: permission denied"
+level=WARN msg="cache file not saved" file=/var/lib/ghchronicle/state-cache.bin err="open /var/lib/ghchronicle/state-cache.bin.tmp: permission denied"
+```
+
+From 2.6.1 the image carries `/var/lib/ghchronicle` owned by uid 65532, and
+Docker fills a new named volume from the directory it is mounted over, owner
+included, so the directory the example configuration names needs nothing done
+to it: measured with a fresh volume, and with an empty one the 2.6.0 image had
+left to root, the collector wrote its state and its cache into both with no
+warning. With nothing mounted there it writes too, and the state goes with the
+container. Up to 2.6.0 the image had no such directory: nothing mounted there
+left one uid 65532 could not create, and a new named volume there was root's,
+which is where the two lines above came from.
+
+Two ways are left to end up with a directory the collector cannot write. A
+named volume mounted where the image has no directory of its own is created
+owned by root: hand it to uid 65532 once, with any image that has a `chown`,
+as in `docker run --rm -v <volume>:/v alpine chown 65532:65532 /v`. A host
+directory is mounted as it is, whoever owns it: `sudo chown 65532:65532` it on
+the host. A configuration that names no `state_file` at all writes to the
+container's working directory, which is writable and goes with the container.
+
+Without the state, every new container starts from nothing: the stargazer walk,
+the whole star history and the co-authored walk again, and every family at
+once. Without the cache, a whole sweep of asking GitHub again what it already
+knew: [the cache beside it](/ghchronicle/configuration/#the-cache-beside-it).
+Without the ledger, a whole sweep of rewriting, which is the one thing it exists
+to prevent: [only what changed is
+written](/ghchronicle/sinks/#only-what-changed-is-written).
 
 ## The port
 
@@ -181,6 +232,69 @@ other sink is outbound.
   </TabItem>
 </Tabs>
 
+## After an upgrade
+
+Pull the new image and recreate the container. Under the default
+[`migrate: auto`](/ghchronicle/configuration/#migrate), its start applies on its
+own, before its first sweep, every change the new release carries that loses
+nothing, and warns about the rest at every start with the two commands that
+apply them: see [Migrations](/ghchronicle/install/upgrading/#migrations). The
+container takes the same flags as the binary, so those run in a one-off
+container of the same service, with its volume, its environment and its user,
+while the service is stopped:
+
+```sh
+docker compose pull ghchronicle
+docker compose up -d ghchronicle
+docker compose logs ghchronicle | grep 'migration pending'
+docker compose stop ghchronicle
+docker compose run --rm ghchronicle -config /config.yaml -migrate
+docker compose run --rm ghchronicle -config /config.yaml -migrate -yes
+docker compose start ghchronicle
+```
+
+The first `run` prints the plan and changes nothing; the second applies it and
+reads back what it cleared. Both mount the volume the service mounts, so they
+find the lock it holds beside the state file: with the service still running,
+`-migrate -yes` refuses, naming the process by the number the service's own
+container gives it, and changes nothing. Measured with two containers on one
+named volume: a `flock` one of them held was refused to the other, and granted
+once the first had gone. A one-shot container a scheduler runs, below, holds
+only the write ledger's lock while it sweeps, which `-migrate -yes` does not
+take, so pause the scheduler for the length of the two runs.
+
+## From PostgreSQL 18 to 19
+
+The compose file's PostgreSQL is 19 since 2.8.1. A new installation has nothing
+to do. PostgreSQL does not open the files an older major version wrote: over a
+volume from 18, the 19 container exits with `there appears to be PostgreSQL data
+in: /var/lib/postgresql/18/docker` and leaves the data as it was. Writing
+`postgres:18-alpine` back starts it again, and staying on 18 is fine.
+
+To move, take a copy of the database with the old file still in place:
+
+```sh
+docker compose stop ghchronicle
+docker compose exec -T postgres pg_dump -U ghchronicle ghchronicle > ghchronicle.sql
+grep 'PostgreSQL database dump complete' ghchronicle.sql
+```
+
+Go on only if the last command printed its line: the next step deletes the old
+volume, and from there on that file is the only copy. Then put `postgres:19-alpine`
+in the file, or take the new one, and run:
+
+```sh
+docker compose down
+docker volume rm ghchronicle_postgres
+docker compose up -d --wait postgres
+docker compose exec -T postgres psql -q -v ON_ERROR_STOP=1 -U ghchronicle ghchronicle < ghchronicle.sql
+docker compose up -d
+```
+
+Only `postgres` is started before the copy is read back, so that the collector
+does not make the tables first. Measured with these commands from 18.7 to 19.0:
+a table of 100,000 rows came back with every row and its primary key.
+
 ## One sweep, then exit
 
 The container takes the same flags as the binary, so a scheduler can run it
@@ -194,4 +308,11 @@ docker run --rm \
   ghcr.io/jmrplens/ghchronicle -config /config.yaml -once
 ```
 
-Mount the state volume in this mode too. It is what makes the second run cheap.
+Mount the state volume in this mode too. It is what makes the second run
+cheap, and what keeps each family to its own cadence: without it every run
+collects every family. From 2.11.0 it also keeps the [write
+ledger](/ghchronicle/sinks/#only-what-changed-is-written) a `-once` saves on its
+way out, so each run sends the stores only what changed since the last; two
+containers that meet on one volume take turns, the second waiting for the
+first for up to the configuration's shortest cadence and then ending without a
+sweep, and one that meets a backfill ends at once.

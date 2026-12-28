@@ -24,6 +24,10 @@ func newTestClient(t *testing.T, h http.HandlerFunc) (*Client, *httptest.Server)
 	t.Cleanup(srv.Close)
 	c := New("test-token", 5*time.Second)
 	c.SetBaseURL(srv.URL)
+	// A server here that answers 502 does so on purpose and for good, so
+	// the retry that follows is asked at once; retry_test.go is where the
+	// pause itself is tested.
+	c.SetRetryPause(0)
 	return c, srv
 }
 
@@ -707,6 +711,38 @@ func TestGraphQLTreatsA200WithAnErrorsArrayAsAnError(t *testing.T) {
 	}
 }
 
+// TestGraphQLPartialKeepsTheDataBesideTheErrors: GitHub answers an aliased
+// batch with a repository it serves nowhere with the other aliases' data and
+// an error whose path is the alias. GraphQLPartial hands both up; GraphQL, for
+// every caller that reads any error as the whole answer failing, decodes
+// nothing.
+func TestGraphQLPartialKeepsTheDataBesideTheErrors(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"r0":{"name":"a"},"r1":null},"errors":[{"type":"NOT_FOUND",` +
+			`"path":["r1"],"message":"Could not resolve to a Repository with the name 'o/b'."}]}`))
+	})
+	var out map[string]any
+	err := c.GraphQLPartial(context.Background(), "{}", nil, &out)
+	partial, ok := errors.AsType[*PartialError](err)
+	if !ok || len(partial.Errors) != 1 || partial.Errors[0].Type != "NOT_FOUND" ||
+		len(partial.Errors[0].Path) != 1 || partial.Errors[0].Path[0] != "r1" {
+		t.Fatalf("err = %#v", err)
+	}
+	if !strings.HasPrefix(err.Error(), "graphql: NOT_FOUND: Could not resolve") {
+		t.Errorf("the partial answer reads %q, not as GraphQL's error does", err)
+	}
+	if r0, _ := out["r0"].(map[string]any); r0["name"] != "a" {
+		t.Errorf("the data beside the error was dropped: %v", out)
+	}
+	var whole map[string]any
+	err = c.GraphQL(context.Background(), "{}", nil, &whole)
+	if _, isPartial := errors.AsType[*PartialError](err); err == nil || isPartial || whole != nil {
+		t.Errorf("GraphQL answered %v and decoded %v", err, whole)
+	}
+}
+
 func TestGraphQLWithNilOutSkipsDecoding(t *testing.T) {
 	t.Parallel()
 	c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -718,29 +754,29 @@ func TestGraphQLWithNilOutSkipsDecoding(t *testing.T) {
 	}
 }
 
-func TestGraphQLMapsAnHTMLGatewayFailureToTooLarge(t *testing.T) {
+// TestGraphQLReadsANonJSONAnswerAsAFailure: an answer that is not JSON is not
+// a GraphQL answer, and unless it is a 502 or a 504 that took GitHub's
+// timeout window it is not that timeout either, however long it took. As a
+// query too large, a login page in front of an Enterprise server would have
+// ended every walk that stops at one as though it had read everything.
+func TestGraphQLReadsANonJSONAnswerAsAFailure(t *testing.T) {
 	t.Parallel()
+	var calls atomic.Int32
 	c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html")
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte("<html><body>502</body></html>"))
-	})
-	err := c.GraphQL(context.Background(), "{}", nil, nil)
-	var tl *TooLargeError
-	if !errors.As(err, &tl) || tl.Status != 502 {
-		t.Errorf("err = %v, want TooLargeError 502", err)
-	}
-}
-
-func TestGraphQLMapsANonJSONAnswerToTooLarge(t *testing.T) {
-	t.Parallel()
-	c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = w.Write([]byte("nope"))
 	})
-	var tl *TooLargeError
-	if err := c.GraphQL(context.Background(), "{}", nil, nil); !errors.As(err, &tl) {
-		t.Errorf("err = %v, want TooLargeError", err)
+	c.SetTimeoutWindow(0)
+	err := c.GraphQL(context.Background(), "{}", nil, nil)
+	if _, tooLarge := errors.AsType[*TooLargeError](err); tooLarge {
+		t.Errorf("err = %v, read as a query too large", err)
+	}
+	if se, ok := errors.AsType[*StatusError](err); !ok || se.Code != http.StatusOK || se.Body != "nope" {
+		t.Errorf("err = %v, want the answer as a StatusError with its body", err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("the server saw %d queries, want one: a 200 is the same answer asked again", n)
 	}
 }
 
@@ -761,24 +797,22 @@ func TestGetTextDropsAuthorizationOnRedirect(t *testing.T) {
 	t.Parallel()
 	var storageAuth, apiAuth string
 	var storageHits int32
-	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/repos/o/n/actions/jobs/1/logs":
-			apiAuth = r.Header.Get("Authorization")
-			rateHeaders(w, "core", 5000, 4998, time.Time{})
-			// Object storage: the signed URL carries its own credentials.
-			http.Redirect(w, r, "/storage/blob?sig=signed", http.StatusFound)
-		case "/storage/blob":
-			atomic.AddInt32(&storageHits, 1)
-			storageAuth = r.Header.Get("Authorization")
-			if r.URL.Query().Get("sig") != "signed" {
-				t.Errorf("signature lost on redirect: %s", r.URL.RawQuery)
-			}
-			w.Header().Set("Content-Type", "text/plain")
-			_, _ = w.Write([]byte("2026-09-06T14:05:55Z line one\nline two\n"))
-		default:
-			http.NotFound(w, r)
+	// Object storage, on a host of its own: the signed URL carries its own
+	// credentials.
+	blob := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&storageHits, 1)
+		storageAuth = r.Header.Get("Authorization")
+		if r.URL.Query().Get("sig") != "signed" {
+			t.Errorf("signature lost on redirect: %s", r.URL.RawQuery)
 		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("2026-09-06T14:05:55Z line one\nline two\n"))
+	}))
+	t.Cleanup(blob.Close)
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		apiAuth = r.Header.Get("Authorization")
+		rateHeaders(w, "core", 5000, 4998, time.Time{})
+		http.Redirect(w, r, blob.URL+"/storage/blob?sig=signed", http.StatusFound)
 	})
 	text, err := c.GetText(context.Background(), "/repos/o/n/actions/jobs/1/logs")
 	if err != nil {
@@ -2116,11 +2150,10 @@ func TestAnUncachedRequestCarriesNoIfNoneMatchAtAll(t *testing.T) {
 	}
 }
 
-// TestGraphQLMapsA500ToTooLargeWhateverItsBody: the gateway's failure is
-// recognized by the status as well as by the content type, so a 5xx is a
-// query to shrink even when it arrives dressed as JSON. The boundary is the
-// first 5xx.
-func TestGraphQLMapsA500ToTooLargeWhateverItsBody(t *testing.T) {
+// TestGraphQLNeverDecodesTheBodyOfA5xx: a failure is recognized by the status
+// as well as by the content type, so a 5xx is a failure even when it arrives
+// dressed as JSON. The boundary is the first 5xx.
+func TestGraphQLNeverDecodesTheBodyOfA5xx(t *testing.T) {
 	t.Parallel()
 	c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -2129,8 +2162,8 @@ func TestGraphQLMapsA500ToTooLargeWhateverItsBody(t *testing.T) {
 	})
 	var out map[string]any
 	err := c.GraphQL(context.Background(), "{ viewer { login } }", nil, &out)
-	if tl, ok := errors.AsType[*TooLargeError](err); !ok || tl.Status != http.StatusInternalServerError {
-		t.Errorf("err = %v, want TooLargeError 500", err)
+	if se, ok := errors.AsType[*StatusError](err); !ok || se.Code != http.StatusInternalServerError {
+		t.Errorf("err = %v, want the 500 as a StatusError", err)
 	}
 	if out != nil {
 		t.Errorf("the body of a 500 was decoded: %v", out)
@@ -2505,7 +2538,7 @@ func TestGraphQLRateReportsAFailureRatherThanAnEmptyBudget(t *testing.T) {
 		w.WriteHeader(http.StatusBadGateway)
 	})
 	st, err := c.GraphQLRate(context.Background())
-	if _, ok := errors.AsType[*TooLargeError](err); !ok {
+	if se, ok := errors.AsType[*StatusError](err); !ok || se.Code != http.StatusBadGateway {
 		t.Errorf("err = %v, want the gateway's failure", err)
 	}
 	if st != (RateState{}) {

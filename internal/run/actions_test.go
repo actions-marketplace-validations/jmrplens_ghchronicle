@@ -91,6 +91,28 @@ func TestASweepDoesNotListTheJobsItAlreadyWrote(t *testing.T) {
 	}
 }
 
+// TestABackfillListsJobsUnlessTheConfigRefuses: a backfill lists every
+// run's jobs by default, and the runs alone under backfill.jobs: false, the
+// recovery of the runs a release before 2.10.0 kept one row of a second for.
+// A sweep lists jobs either way.
+func TestABackfillListsJobsUnlessTheConfigRefuses(t *testing.T) {
+	t.Parallel()
+	r, _, _ := fakeRunner(t)
+	r.Backfill = true
+	if !r.actions(time.Now()).Jobs {
+		t.Error("a backfill with backfill.jobs unset lists no jobs")
+	}
+	off := false
+	r.Cfg.Backfill.Jobs = &off
+	if r.actions(time.Now()).Jobs {
+		t.Error("a backfill under backfill.jobs: false lists jobs")
+	}
+	r.Backfill = false
+	if !r.actions(time.Now()).Jobs {
+		t.Error("a sweep under backfill.jobs: false lists no jobs")
+	}
+}
+
 // TestTheFirstSweepRemembersEveryRepositorysRuns: actions is built once per
 // repository, and on the first sweep the family is not yet marked for any
 // of them. What the first repository's collector remembered must still be
@@ -105,20 +127,23 @@ func TestTheFirstSweepRemembersEveryRepositorysRuns(t *testing.T) {
 		t.Errorf("the first sweep asks for %d pages of %d, want 10 of 100", first.Walk.Pages, first.PerPage)
 	}
 	seen := collect.RunKey{ID: 1, Attempt: 1}
-	first.Expanded[seen] = struct{}{}
+	first.Expanded[seen] = now
 	second := r.actions(now)
 	if _, ok := second.Expanded[seen]; !ok {
 		t.Error("the second repository of the first sweep forgot what the first one expanded")
 	}
 
-	// An ordinary sweep: pages of thirty, and as many of them as reach the
-	// two hundred runs two pages of a hundred did.
+	// An ordinary sweep: pages of thirty, read to its window, with a ceiling
+	// as high as the first sweep's.
 	every, _ := r.Cfg.Interval("actions")
 	r.State.LastRun["actions"] = now.Add(-every)
 	ordinary := r.actions(now)
-	if ordinary.PerPage != 30 || ordinary.Walk.Pages*ordinary.PerPage < 200 {
-		t.Errorf("an ordinary sweep asks for %d pages of %d, want pages of 30 reaching 200 runs",
-			ordinary.Walk.Pages, ordinary.PerPage)
+	if ordinary.PerPage != 30 || ordinary.Walk.Pages*ordinary.PerPage < first.Walk.Pages*first.PerPage {
+		t.Errorf("an ordinary sweep asks for %d pages of %d, want pages of 30 reaching the %d runs of the first",
+			ordinary.Walk.Pages, ordinary.PerPage, first.Walk.Pages*first.PerPage)
+	}
+	if ordinary.Refusals == nil {
+		t.Error("an ordinary sweep keeps no memory of a timing GitHub refused")
 	}
 	if _, ok := ordinary.Expanded[seen]; !ok {
 		t.Error("an ordinary sweep forgot what the first sweep expanded")
@@ -149,5 +174,44 @@ func TestTheActionsWindowIsTwiceTheCadenceAndNeverUnderTwoHours(t *testing.T) {
 	}
 	if got := r.actions(now); !got.Since.Equal(now.Add(-6 * time.Hour)) {
 		t.Errorf("a three hour cadence reads from %s, want two cadences back", got.Since)
+	}
+}
+
+// TestActionsAfterAStopReachesBackToTheLastRun: a pass whose last run is older
+// than its window starts a cadence before that run, never past the first
+// sweep's month, with the first sweep's pages and a cap on the job listings
+// wide enough for the runs of a night. A pass that is merely late is the
+// ordinary one, pages of thirty and twenty job listings, whatever the cadence.
+//
+// Over the ten days to 2026-12-02, 28 of the 32 eight hour windows of the
+// production store held a repository with more than thirty runs, the most 294.
+func TestActionsAfterAStopReachesBackToTheLastRun(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 9, 12, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, every             string
+		stopped                 time.Duration
+		since                   time.Time
+		pages, perPage, jobRuns int
+	}{
+		{"on time", "15m", 15 * time.Minute, now.Add(-2 * time.Hour), 34, 30, 20},
+		{"late", "15m", time.Hour, now.Add(-2 * time.Hour), 34, 30, 20},
+		{"late to the second", "15m", 2 * time.Hour, now.Add(-2 * time.Hour), 34, 30, 20},
+		{"late by a slow cadence", "3h", 5 * time.Hour, now.Add(-6 * time.Hour), 34, 30, 20},
+		{"ten hours", "15m", 10 * time.Hour, now.Add(-10*time.Hour - 15*time.Minute), 10, 100, 300},
+		{"ten hours at a slow cadence", "3h", 10 * time.Hour, now.Add(-13 * time.Hour), 10, 100, 300},
+		{"sixty days", "15m", 60 * 24 * time.Hour, now.AddDate(0, 0, -30), 10, 100, 300},
+	} {
+		r := pullsRunner(t)
+		r.Cfg.Every = config.Every{Families: map[string]string{"actions": tc.every}}
+		if err := r.Cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		r.State.Mark("actions", now.Add(-tc.stopped))
+		got := r.actions(now)
+		if !got.Since.Equal(tc.since) || got.Walk.Pages != tc.pages || got.PerPage != tc.perPage || got.MaxJobRuns != tc.jobRuns {
+			t.Errorf("%s: since %s, %d pages of %d, %d job listings; want since %s, %d of %d, %d", tc.name,
+				got.Since, got.Walk.Pages, got.PerPage, got.MaxJobRuns, tc.since, tc.pages, tc.perPage, tc.jobRuns)
+		}
 	}
 }

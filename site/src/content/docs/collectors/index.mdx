@@ -1,12 +1,12 @@
 ---
 title: What is collected
-description: The thirty-four families of GitHub metrics ghchronicle collects, what each one asks the API for, and the reason each exists.
+description: The thirty-seven families of GitHub metrics ghchronicle collects, what each one asks the API for, and the reason each exists.
 searchTitle: What ghchronicle collects from GitHub
 ---
 
 import { Aside } from "@astrojs/starlight/components";
 
-Thirty-four families, ninety-three measurements. This page is what each family
+Thirty-six families, one hundred and seventeen measurements. This page is what each family
 is _for_; the [measurements reference](/ghchronicle/collectors/measurements/)
 is every tag and field.
 
@@ -62,13 +62,15 @@ other repository has its stars counted per day and nobody named (see
 [what GitHub will not give](/ghchronicle/api/limits/)).
 
 **`forks`** collects who forked and when. The repository snapshot carries a
-fork count, which says how many but never when or by whom. The list is walked
-through REST on the first sweep of a fresh install and in a backfill; after
-that the newest hundred of every repository ride in the same kind of batch
-the stars do. A fork row is not static the way a star is: it carries the
-fork's own stars and how long since it was pushed, so a repository the batch
-reports holding more than a hundred forks is walked through REST as well,
-which refreshes those on up to five hundred forks as it always did.
+fork count, which says how many but never when or by whom. Only a repository
+whose listing counts a fork, or with forks remembered, is asked. GraphQL's list
+of each rides in the same kind of batch the stars do, and the REST list is read
+beside it on every pass, conditionally, up to five hundred forks: REST also
+names the forks of accounts GitHub hides, which GitHub's count, like GraphQL's
+list, leaves out. So each row says whether GitHub counts the fork, and a fork
+the state file remembers that a whole read of the REST list no longer finds is
+written once as gone (see
+[`gh_fork`](/ghchronicle/collectors/measurements/#stars-and-forks)).
 
 ## Repositories
 
@@ -87,7 +89,11 @@ latency.
 version with an actor and a date, which is the only record GitHub keeps of the
 moment a protection was turned off. The ruleset itself, what it enforces and
 who may walk past it, is a daily snapshot in `repo`; this is the history that
-snapshot's `days_since_change` only summarizes.
+snapshot's `days_since_change` only summarizes. It also collects every push
+those rules, or classic branch protection, did not simply let through: each
+bypass and each blocked push, with the rules it failed and why, which is who
+DID walk past a rule where the snapshot says who may. GitHub keeps those for a
+month, and shows them only to a repository's admins.
 
 **`branches`** collects the live branch list, one row per branch carrying the
 age of its tip. Nothing else answers "which branches were abandoned": GitHub's
@@ -123,15 +129,20 @@ count of open pull requests says nothing about how the work actually goes; the
 interesting numbers are durations. How long until someone reviewed it, how long
 until it merged, how big the diff was, how many review rounds it took. One
 GraphQL query per repository covers both: a sweep walks what was updated in
-the last two cadences, ten at a time, and once a day reads a whole page sized
-to the repository, which is the only read that rewrites an open pull request
-nobody touched.
+the last two cadences, ten at a time, and the first sweep of each UTC day
+reaches back to the day's read before it and also reads every open item,
+whatever it was last updated, which is the only read that rewrites an open
+pull request nobody touched.
 
 **`commits`** collects the commit history with its size and its signature. This
-is what replaces `stats/code_frequency`, which answers 202 with an empty body
-forever on a personal account. GraphQL gives lines added and removed per
-commit, attributed to an author and dated to the commit rather than to a week,
-and the signature comes with it for the same query.
+is what replaces `stats/code_frequency`, which is not called: it answered 202
+on every ask in September 2026, and answers 200 since once a 202 has started
+the computation, but GraphQL gives lines added and removed per commit, attributed to an author and dated to the commit rather than to a week,
+and the signature comes with it for the same query. A push is noticed by the id
+of the branch's head, so a commit made hours or days before it was pushed is
+read too, up to thirty days back; an older one needs a backfill of `commits`.
+Loki leaves out what is older than its `max_age`, so a late commit may not reach
+it.
 
 **`issueevents`** collects the transitions rather than the state. `issues` says
 what a pull request ended up as; this says when it was labelled, closed,
@@ -148,6 +159,16 @@ list on every event of every type it can name, field for field; a pull
 request in a stack is read through its own list because `added_to_stack` has
 no timeline type, and the one thing the list sees that this does not is a
 commit referencing an issue nobody has touched, three events in 2,217.
+
+The three of them ask only where something moved. One GraphQL query per
+twenty-five repositories first asks each which commit heads its default branch,
+when it was committed and when its newest issue and its newest pull request were
+updated, and a family asks nothing of a repository where nothing moved since its
+own window, which for `commits` is thirty days where the head is not the one it
+last read: on the account this was measured on, about half of the `issues` and
+`issueevents` queries and 96 per cent of the `commits` ones. The day's read of
+every open item of `issues` and a backfill are read everywhere. [Cost of a
+sweep](/ghchronicle/api/cost/#asking-first-what-moved) has the count.
 
 **`deps`** collects the dependency graph, off by default. Two shapes of the
 same subject: the SBOM as a photograph, which is a licence histogram, and the
@@ -192,8 +213,8 @@ expiry.
 
 **`joblogs`** collects the text a failed job printed. It is the one thing here
 that is a log rather than a measurement, and it answers the question a chart
-never can: not "the build failed" but why. Only failures, and only their last
-forty lines. Off by default.
+never can: not "the build failed" but why. Only failures, at most fifty a
+repository in a sweep, and only their last forty lines. Off by default.
 
 **`deployments`** collects the newest deployments of every repository, which is
 the surface a delivery dashboard reads. One GraphQL point per five
@@ -203,10 +224,12 @@ than plain numbers.
 
 ## Security
 
-**`security`** counts open alerts by severity and state, and records
-**explicitly which features are switched on**. That last part is why no data
-and no alerts are distinguishable: without it, a repository with Dependabot off
-looks exactly like one with nothing to fix.
+**`security`** counts open alerts by severity and state, from the Dependabot,
+code scanning and secret scanning lists, and records **explicitly which
+features are switched on**. That last part is why no data and no alerts are
+distinguishable: without it, a repository with Dependabot off looks exactly
+like one with nothing to fix. A secret scanning alert is written without its
+secret, which is never asked for, and without where it was found.
 
 **`analyses`** collects the code scanning analyses themselves, not just the
 alerts. An alert says what is wrong now. An analysis says the scan ran, when,
@@ -214,13 +237,37 @@ on which commit, with which version of the tool, and how many results it found,
 which is what answers "did the scan actually run on that release". GitHub
 prunes them, so they have to be captured while they are there.
 
+**`advisories`** reads each repository's security advisories: the reports
+others sent through private vulnerability reporting, whatever became of them,
+and the maintainers' own drafts and publications. A report closed without
+publication is visible nowhere else.
+
+**`reported`** is the other direction: the advisories this account reported,
+is credited in or collaborates on in other people's repositories. No endpoint,
+REST or GraphQL, lists them, but a repository's own list shows its author every
+report in every state. So it asks the repositories four sources name, with no
+list in the configuration: the inbox's advisory threads, which arrive when a
+report moves; the issues and pull requests that involve the account elsewhere
+and the repositories GitHub says it contributed to, which hold a report still
+in triage that has notified nothing yet; and the reviewed global advisory
+database, read by update, which names the repository of an advisory crediting
+the account even when it did nothing else there. Every repository that named
+one is kept in the state file. Where an advisory names its temporary private
+fork, the pull requests the account opened there are its fixes, read until the
+maintainers merge them; publication deletes the fork, so a fix last seen open is
+then settled by asking the repository whether its head reached its branch. What
+an advisory not yet published says about the flaw, a fix's title included, is
+written only when `advisories.unpublished_details` is on.
+
 ## Account
 
-**`account`** is one GraphQL query and the cheapest thing in the project. It
-returns the full 366-day contribution calendar, every contribution total, the
-per-repository commit breakdown and the sponsors block for **one point of a
-five thousand point budget**. The same data over REST would be dozens of calls
-and would not include the calendar at all.
+**`account`** is two GraphQL queries, a point each, and the cheapest thing in
+the project. The first returns the full 366-day contribution calendar, every
+contribution total, the per-repository commit breakdown and the sponsors block;
+the second, the shade of each of those days, asked of every calendar year they
+span. Together they cost **two points of a five thousand point budget**. The
+same data over REST would be dozens of calls and would not include the calendar
+at all.
 
 **`profile`** collects packages, gists, social accounts and the follower graph.
 Packages come from REST deliberately: GraphQL reports zero packages for an
@@ -228,9 +275,17 @@ account while REST lists them.
 
 **`outbound`** is the other half of everything else here. Every other family
 measures what the account owns; this measures what it reads and what it
-contributes to: the stars it gave, and the pull requests it opened in other
-people's repositories. All of it is GraphQL, one point a query: the starred
-list, five issue searches and the two comment walks.
+contributes to: the stars it gave, the pull requests it opened in other
+people's repositories, and those repositories themselves, how many stars each
+has and whether it is private. All of it is GraphQL, one point a page: the starred
+list, five issue searches, the two comment walks and the accepted answers the
+account wrote, which are read apart from the comments so that an answer
+accepted weeks after it was written is not missed. A sweep reads up to five
+pages of the starred list, every page of the two searches for what is still
+open, and the other three, which are ordered by what moved last, back to a
+cadence before the sweep before: their first page, unless more than a hundred
+items moved in that time. A backfill reads the starred list and those three to
+the end as well.
 
 **`totals`** asks GitHub for the numbers that are true since the beginning:
 pull requests merged ever, commits ever, issues opened ever, and the whole life
@@ -243,7 +298,9 @@ file limit, forty thousand where this was measured. Search reports a total for
 any query and GraphQL reports one for any connection, so one query of ten
 aliased searches, one REST search for
 the commit count and one batched query give a number that is one row and is
-right on the first sweep of a fresh install.
+right on the first sweep of a fresh install. The archived repositories the
+default filter sets aside are in it too, from the query that dates their
+archive, so their stars and forks stay in the account's totals.
 
 **`ratelimit`** is the only measurement the collector takes of itself: what is
 left in each of GitHub's fifteen independent budgets and when each resets.
@@ -254,7 +311,10 @@ want of budget looks exactly like a family with nothing to report.
 used, and when the key that signs every commit expires.
 
 **`stats`** collects commits per week and the hour-of-week punch card, the two
-`stats` endpoints that actually answer for a personal account.
+`stats` endpoints that actually answer for a personal account, and each
+repository's contributors list: GitHub's own count of commits on the default
+branch per account over the repository's whole life, apps included, which no
+backfill of commits reaches past the window it reads.
 
 **`history`** walks every past year's contribution calendar, one GraphQL point
 per year, back to the day the account was created. Off by default because it
@@ -262,7 +322,7 @@ only needs to happen once.
 
 **`achievements`** collects the badges on the public profile page, and it is the
 one family that does not come from the API at all: GitHub lists achievements in
-neither REST nor GraphQL, so the page is read once a day as an anonymous
+neither REST nor GraphQL, so the page is read every hour as an anonymous
 visitor, without the token and charged to no budget. Beside each badge it
 writes how far the account is from that badge's next tier, which does come from
 the API. The parser is strict on purpose: when GitHub redesigns the page the

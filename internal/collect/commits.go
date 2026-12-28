@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jmrplens/ghchronicle/v2/internal/ghapi"
@@ -10,10 +11,11 @@ import (
 
 // Commits collects the commit history with its size and its signature.
 //
-// This is what replaces `stats/code_frequency`, which answers 202 with an
-// empty body forever on a personal account. GraphQL gives lines added and
-// removed per commit, which is the same number aggregated, and gives it
-// attributed to an author and dated to the commit rather than to a week.
+// This is what replaces `stats/code_frequency`, which is not called: it
+// answered 202 on every ask on 2026-09-07, and answers 200 since, once a 202
+// has started the computation (measured 2026-12-14), but GraphQL gives lines
+// added and removed per commit, which is the same number aggregated, and gives
+// it attributed to an author and dated to the commit rather than to a week.
 //
 // The signature comes with it. Nothing else in the project records whether the
 // history is signed, and it is one query either way.
@@ -25,20 +27,48 @@ type Commits struct {
 	Since time.Time
 	// First is how many commits to ask for, capped by GitHub at 100.
 	First int
-	// Walk pages further back through the history, a hundred commits at a
-	// time. One page is the increment a sweep needs; a backfill walks it all,
-	// because without that the lines-changed series begins on install day.
+	// Walk pages further back through the history, fifty commits at a time,
+	// or fewer once the gateway has given up on a page. One page is the
+	// increment a sweep needs; a backfill walks it all, because without that
+	// the lines-changed series begins on install day.
 	Walk Walk
+	// Author is the account's GraphQL node id, set for a fork: its default
+	// branch is its upstream's history, synced in, and none of that is the
+	// account's work. GitHub filters the history by author itself, so a fork
+	// costs a page however long its upstream is: measured on 2026-11-17,
+	// jmrplens/renovate's default branch held 27,158 commits and none by the
+	// account. Empty reads every commit, which is a repository of its own.
+	//
+	// With an author the history is never read from before the repository
+	// was created, which for a fork is when the account forked it. GitHub
+	// filters by author by walking the history, so a whole history is a walk
+	// of the upstream's: on 2026-11-17 the first page of six of
+	// jmrplens/winget-pkgs took 9.3 s unbounded, and a backfill's walk of it
+	// met the gateway's ten seconds at the smallest page, where bounded by the
+	// fork's creation the same page took 3.0 s and held the same eleven
+	// commits.
+	Author string
+	// Head, when not nil, is given the oid of the branch head this walk read
+	// down from, once the walk has reached its end: the last page, or Since.
+	// A walk that failed, that GitHub answered with nothing here, or that
+	// stopped at the pages it was allowed leaves it alone, because the commits
+	// past where it stopped were not read. It is the head GitHub answered this
+	// walk with, and not the one another query named a moment before: a push
+	// or a lagging replica between the two would otherwise record a head whose
+	// commits nobody read. Every later page is of that same head, whose oid is
+	// part of the cursor.
+	Head *string
 }
 
 const commitsQuery = `
-query($owner: String!, $name: String!, $first: Int!, $since: GitTimestamp, $after: String) {
+query($owner: String!, $name: String!, $first: Int!, $since: GitTimestamp, $after: String, $author: CommitAuthor) {
   repository(owner: $owner, name: $name) {
     defaultBranchRef {
       name
       target {
+        oid
         ... on Commit {
-          history(first: $first, since: $since, after: $after) {
+          history(first: $first, since: $since, after: $after, author: $author) {
             totalCount
             pageInfo { hasNextPage endCursor }
             nodes {
@@ -97,6 +127,7 @@ type checkSuite struct {
 type commitRef struct {
 	Name   string `json:"name"`
 	Target struct {
+		OID     string        `json:"oid"`
 		History commitHistory `json:"history"`
 	} `json:"target"`
 }
@@ -137,7 +168,7 @@ type commitAuthor struct {
 	} `json:"user"`
 }
 
-func (cm Commits) Collect(ctx context.Context, c *ghapi.Client, repo Repo, _ time.Time) ([]sink.Point, error) {
+func (cm Commits) Collect(ctx context.Context, c *ghapi.Client, repo Repo, now time.Time) ([]sink.Point, error) {
 	first := cm.First
 	if first <= 0 || first > 100 {
 		first = 100
@@ -149,43 +180,69 @@ func (cm Commits) Collect(ctx context.Context, c *ghapi.Client, repo Repo, _ tim
 	if first > 50 {
 		first = 50
 	}
-	var res struct {
-		Repository struct {
-			DefaultBranchRef commitRef `json:"defaultBranchRef"`
-		} `json:"repository"`
-	}
-
 	w := cm.Walk
 	if w.Since.IsZero() {
 		w.Since = cm.Since
 	}
 	base := repoTags(repo.Owner, repo.Name)
 	var points []sink.Point
-	after := ""
-	most := w.limit(1)
-	for range most {
-		vars := map[string]any{"owner": repo.Owner, "name": repo.Name, "first": first}
-		if !cm.Since.IsZero() {
-			vars["since"] = cm.Since.UTC().Format(time.RFC3339)
-		}
-		if after != "" {
-			vars["after"] = after
+	after, head := "", ""
+	// What the walk may read is counted in commits rather than in pages, so a
+	// page halved below reads the span it was given in more requests: a sweep
+	// asks one page, and at twenty-five that is two.
+	for left := w.limit(1) * first; left > 0; {
+		vars := cm.variables(repo, first, after)
+		// A new value for every page. Decoded over the page before, a branch
+		// deleted between the two, which GitHub answers with a null ref, would
+		// leave that page and its cursor in place, and a walk with no page
+		// limit would go round on it.
+		var res struct {
+			Repository struct {
+				DefaultBranchRef commitRef `json:"defaultBranchRef"`
+			} `json:"repository"`
 		}
 		if err := c.GraphQL(ctx, commitsQuery, vars, &res); err != nil {
+			if _, tooLarge := errors.AsType[*ghapi.TooLargeError](err); tooLarge && first > 10 {
+				// Same cursor, half the page, while it is larger than ten, as
+				// the pull request walk does: fifty is asked again at 25, 12
+				// and 6. The contexts of a busy repository's checks are what
+				// outlast the gateway: the production proxy's log from
+				// 2026-09-11 to 2026-09-29 holds twelve of this query's pages
+				// answered with GitHub's timeout, all of fifty commits, in six
+				// repositories, and each ended its walk as though the history
+				// had run out. Measured on 2026-09-29 on the newest commits of
+				// jmrplens/phonometry: fifty answered 502 after 10.9 s, and the
+				// same page at twenty-five answered in 4.8 s, the next
+				// twenty-five in 7.8 s and twelve in 3.9 s.
+				first /= 2
+				continue
+			}
 			// An empty repository has no default branch, which is not a
-			// failure. Neither is a page that times out on a large history.
-			// A spent budget or a canceled sweep is, and returning the
-			// pages walked so far with no error would hide it.
+			// failure. A page the gateway still gives up on at the smallest
+			// size the halving reaches, six from fifty, is, and so are a
+			// spent budget and a canceled sweep: each is handed up with the
+			// pages walked so far, which the runner writes, reports and keeps
+			// out of a backfill's checkpoint.
 			if isSkippableGraphQL(err) {
 				return points, nil
 			}
 			return points, err
 		}
-		pts, next := commitPoints(res.Repository.DefaultBranchRef, base)
+		left -= first
+		if after == "" {
+			head = res.Repository.DefaultBranchRef.Target.OID
+		}
+		pts, next := commitPoints(res.Repository.DefaultBranchRef, base, PushReach(now))
 		points = append(points, pts...)
 		// The since argument already bounds the server side; this stops the
 		// walk once a page has clearly gone past it, which saves the request.
 		if next == "" || (len(pts) > 0 && w.past(pts[len(pts)-1].Time)) {
+			if res.Repository.DefaultBranchRef.Target.OID == "" {
+				// The branch went away between two pages, so what was behind
+				// this one was not read.
+				head = ""
+			}
+			cm.reached(head)
 			break
 		}
 		after = next
@@ -193,12 +250,66 @@ func (cm Commits) Collect(ctx context.Context, c *ghapi.Client, repo Repo, _ tim
 	return points, nil
 }
 
+// variables is what one page of the history is asked with.
+func (cm Commits) variables(repo Repo, first int, after string) map[string]any {
+	vars := map[string]any{"owner": repo.Owner, "name": repo.Name, "first": first}
+	if cm.Author != "" {
+		vars["author"] = map[string]any{"id": cm.Author}
+	}
+	if since := cm.floor(repo); !since.IsZero() {
+		vars["since"] = since.UTC().Format(time.RFC3339)
+	}
+	if after != "" {
+		vars["after"] = after
+	}
+	return vars
+}
+
+// reached hands the head of a walk that came to its end to whoever asked for
+// it. An empty repository has none.
+func (cm Commits) reached(head string) {
+	if cm.Head != nil && head != "" {
+		*cm.Head = head
+	}
+}
+
+// floor is the earliest commit the history is read from: Since, or for a
+// history filtered by author, the repository's creation if that is later.
+func (cm Commits) floor(repo Repo) time.Time {
+	if cm.Author != "" && repo.CreatedAt.After(cm.Since) {
+		return repo.CreatedAt
+	}
+	return cm.Since
+}
+
+// PushReach is how far back the commits of a push are read: thirty days.
+//
+// history(since:) filters by when each commit was made, and GitHub dates no
+// commit by its push, so the bound is a guess at how old a commit may be when
+// it is pushed. Of the 295 commits of two repositories the two hour window
+// missed in production between 2026-11-22 and 2026-12-02, half had waited under
+// seven hours in one and under thirteen in the other; thirty days is what a
+// first sweep reads, and it holds a branch that took a month to merge. A commit
+// older than that when it reaches the default branch needs a backfill of
+// commits.
+//
+// It is also how far back a commit GitHub answers without checks is written as
+// gated by nothing: only a backfill reads further, and there no rollup is not
+// a fact about the commit (see commitPoints).
+func PushReach(now time.Time) time.Time { return now.AddDate(0, 0, -30) }
+
 // commitPoints renders one page and returns the cursor of the next, or empty
-// when the history ends.
-func commitPoints(ref commitRef, base map[string]string) (points []sink.Point, next string) {
+// when the history ends. A commit made before reach that GitHub answers with
+// no rollup is written without a gate.
+func commitPoints(ref commitRef, base map[string]string, reach time.Time) (points []sink.Point, next string) {
 	branch := ref.Name
 	for i := range ref.Target.History.Nodes {
 		cmt := &ref.Target.History.Nodes[i]
+		// Who wrote it and on which branch it was read are fields, never
+		// tags: GitHub matches a commit's email to an account after the
+		// commit, so 3fa2df962b9d of jmrplens/gitlab-mcp-server was stored
+		// once as bfs2021 and again as zgy, and a default branch renamed or
+		// switched would have been a second row of every commit read again.
 		author := cmt.Author.Name
 		if cmt.Author.User != nil && cmt.Author.User.Login != "" {
 			author = cmt.Author.User.Login
@@ -215,33 +326,20 @@ func commitPoints(ref commitRef, base map[string]string) (points []sink.Point, n
 			"churn": cmt.Additions + cmt.Deletions, "changed_files": cmt.ChangedFiles,
 			"commits": 1, "signed": valid, "oid": cmt.OID,
 			"headline": cmt.MessageHeadline, "url": cmt.URL,
+			"commit_author": author, "default_branch": branch,
 		}
 		if n := cmt.AssociatedPullRequests.Nodes; len(n) > 0 {
 			fields["pull_request"] = n[0].Number
 		}
-		// Whether the commit itself came out green. A workflow run that failed
-		// says one job failed; this says the gate did, which is the number a
-		// reader means by "how often is main red". A field and not a tag: the
-		// row is dated when the commit was made and the gate finishes later,
-		// so as the tag `checks` a commit seen PENDING by one sweep and
-		// FAILURE by the next was two rows at the same instant for ever.
-		// Under a new name so a database that already holds the tag column
-		// keeps accepting writes.
-		gate := "none"
-		if r := cmt.StatusCheckRollup; r != nil {
-			gate = r.State
-			fields["checks_total"] = r.Contexts.TotalCount
-			fields["checks_failed"] = boolInt(r.State == "FAILURE")
-		}
-		fields["gate"] = gate
+		gateOf(fields, cmt.StatusCheckRollup, cmt.CommittedDate.Before(reach))
 		sha := cmt.OID[:min(12, len(cmt.OID))]
 		points = append(points, sink.Point{
 			Measurement: "gh_commit",
 			Tags: merge(base, map[string]string{
 				// The hash is the identity of the fact. Two commits in the same
 				// second by the same author would otherwise share a row.
-				"sha":    sha,
-				"author": author, "branch": branch, "signature": sigState,
+				"sha":       sha,
+				"signature": sigState,
 			}),
 			Fields: fields,
 			Time:   cmt.CommittedDate,
@@ -252,6 +350,32 @@ func commitPoints(ref commitRef, base map[string]string) (points []sink.Point, n
 		return points, ref.Target.History.PageInfo.EndCursor
 	}
 	return points, ""
+}
+
+// gateOf writes whether the commit itself came out green. A workflow run that
+// failed says one job failed; this says the gate did, which is the number a
+// reader means by "how often is main red". A field and not a tag: the row is
+// dated when the commit was made and the gate finishes later, so as the tag
+// `checks` a commit seen PENDING by one sweep and FAILURE by the next was two
+// rows at the same instant for ever. Under a new name so a database that
+// already holds the tag column keeps accepting writes.
+//
+// A commit GitHub answers with no rollup is gated by nothing only while it is
+// recent. GitHub forgets the checks of older commits: every gated commit
+// production held from before March 2026, 34 of 34, answered no rollup and no
+// check suite on 2026-12-14, exactly as a commit nothing ran on, while 81 of
+// 81 sampled from 2026-03-31 to 2026-11-14 still answered one. So past the push
+// reach, which only a backfill reads, no rollup writes none of the three
+// fields, and a store that merges a row's fields keeps the gate it holds.
+func gateOf(fields map[string]any, r *checkRollup, old bool) {
+	switch {
+	case r != nil:
+		fields["gate"] = r.State
+		fields["checks_total"] = r.Contexts.TotalCount
+		fields["checks_failed"] = boolInt(r.State == "FAILURE")
+	case !old:
+		fields["gate"] = "none"
+	}
 }
 
 // checkPoints records the checks that are not GitHub Actions.

@@ -1,13 +1,12 @@
 ---
 title: What they show
-description: The seventeen sections and their one hundred and fifty four panels, one capture each, and what changes when the store cannot answer.
+description: The seventeen sections and their one hundred and seventy seven panels, one capture each, and what changes when the store cannot answer.
 searchTitle: What the GitHub metrics dashboards show
 ---
 
 import { Aside } from "@astrojs/starlight/components";
 
-One dashboard, rendered once per store. Seventeen sections, one hundred and
-fifty four panels, in the same places with the same titles whichever database
+One dashboard, rendered once per store. Seventeen sections, one hundred and seventy seven panels, in the same places with the same titles whichever database
 you chose. One capture per section below, in the order the dashboard puts them.
 
 Every section but the Overview opens collapsed. Open, the first seven were
@@ -32,6 +31,78 @@ than all of them.
   says so. No capture on this page is of a real account.
 </Aside>
 
+A repository is told apart by its full name on every panel. Two owners can give
+a repository the same name, as an account and an organization it belongs to
+each keep a `.github`, and a query that grouped, joined, counted or took the
+newest row by the short name alone made the two one: "Open the longest" listed
+`alice/x#5` and `acme/x#5` as one pull request, and every chart per repository
+drew them as one series. Since 2.6.1 every store keys a repository by its full
+name, and the exporter keeps the full name on every gauge that names one. A
+table still shows the short name, so the two are two rows of one name, and the
+repository picker still filters by it. A chart in InfluxDB and PostgreSQL names
+a series by its short name unless two repositories in the range share it, and
+then by their full names; the other three stores name both by the short name.
+
+A tile that is a median or a share has no number in a range with nothing to
+measure, and since 2.6.2 it says what the range lacked rather than drawing an
+empty space under its label: "none merged" under the time to merge and the
+lines per pull request, "no issue closed", "none decided" under the success
+rate, "no runs" and "no jobs" under the run duration and the queue wait, "no
+commits" under the signed share, and "no deliveries" on the webhook failure
+rate. The words under a tile are drawn in the color of the text, not in that
+of the tile's lowest threshold, which is red for the success rate and the
+signed share: "none decided" is not a failed build. A count over such a range
+reads 0. A total has no number either, since the SQL stores' sum of no rows is
+null, and it says what the range lacked too: "no traffic" under the views and
+the two unique counts, "not read" under the stars and forks, the artifact
+storage and the cache, "no commits" under the lines added and removed, "no
+releases" under the download total, "none open" under the open alerts, and "no
+usage" under the spend. Before 2.6.2 a group of totals the range held none of,
+the traffic or the open alerts of a repository without any, was a panel with
+nothing in it at all, not even the names: Grafana sizes a tile's text by its
+value, and an empty one is drawn at no size.
+
+Over a range or a repository with nothing in it, every store draws the tiles
+the SQL stores draw, reading 0 or no value where they do: Graphite for a path
+it has never held, Elasticsearch for a range it holds no document in, and
+Prometheus for a query that finds no series. Before 2.6.2 such a tile left its
+group in those three, and over a repository with nothing in it eighteen tiles
+were missing from Graphite and twenty from Elasticsearch. Until 2.6.4 one case
+was left, in Elasticsearch: a value added up from the newest document of each
+repository, release or alert, the star and fork counts, the artifact storage
+and the cache, the download total and the open alerts, left its group when
+there was no such document, since the datasource fails outright on that
+aggregation over nothing, and the success rate, the run duration and the queue
+wait beside the two byte totals left it as well, because that panel added
+every value up and would have read a value of nothing as 0. Those four groups
+now add their values up in the panel's own transformations: each value arrives
+under the name of its tile, once per repository, release or alert where it is
+added up, the values of one name are added together, and a name nothing was
+read under has no value. A query that answers only the name, over any range,
+stands in for each total where nothing answers, so every group draws what the
+other stores draw.
+
+Over a range no sweep reached, the groups of the account's own snapshots, which
+the SQL stores read as the newest row of the range, say what the range lacked
+as well: since 2.6.4 every tile of Community, Account, Since the account began,
+Sponsorship and Repositories reads "not read" in every store, and so does each
+bar of Contribution mix (last year), which reads the snapshot the contributions
+in Account read. Until then the first four groups read "No data" in all five,
+as the SQL stores had no row to read, the repository count left its group in
+all five, taking the stars and the forks with it in Elasticsearch, and the bar
+gauge read "No data" in every store but Graphite, which drew its four names
+with nothing beside them. Before 2.6.2 Graphite, whose paths answer a range
+they hold nothing in with nulls, drew three of the groups as a panel with
+nothing in it, not even the names, and Elasticsearch drew the four names of
+Sponsorship with nothing beside them. A year with none of the four kinds of
+contribution has no mix to draw either. The bars read the newest snapshot of
+the range, as the Contributions tile does, so when that snapshot holds none of
+the four every bar reads "not read" beside a Contributions tile of 0, in every
+store and even where an older snapshot in the range held some. Until 2.6.4 the
+SQL stores and Graphite drew that older snapshot's mix there: the SQL stores
+left out every snapshot whose four kinds added up to 0, and Graphite's bars
+took the last share the range held, passing over the snapshot that has none.
+
 ## Overview
 
 A masthead rather than a panel: the mark, large and centered, the name under
@@ -46,7 +117,37 @@ column, sixteen tiles were four screens of single numbers and four groups are
 one. The repository variable beside them filters every section at once. Stars
 and forks add up the newest row per repository rather than every row in the
 range, because both are current state and a sum over the range would count
-every sweep.
+every sweep. A live repository's row is its `gh_repo`, which a sweep writes
+every hour, and an archived one's is its `gh_repo_total`. A repository the
+default filter sets aside for being archived gets no `gh_repo` row from a sweep,
+so the picker stops offering it once the last backfill is behind it, but people
+still star and fork it and every `totals` sweep reads its counts again. With
+All selected the sums include it. The four stores that sum over the dashboard
+range can leave its row out of a range shorter than the `totals` cadence, an
+hour by default; Prometheus takes no range here, each sum being an instant
+query over what the running collector pushed last. An archived repository the
+configuration no longer collects is left out, as the picker leaves out a live
+one: a row a backfill wrote under an earlier configuration stays in the store,
+and on the account this was checked against one such archived fork added 8
+stars and 3 forks, 393 and 106 where GitHub gave 385 and 103 for what the
+sweeps collect. The SQL dashboards count an archived row only for a repository
+with a `gh_repo_total` row in the last seven days, the picker's own window.
+Elasticsearch and Graphite cannot ask that of one window while reading
+another, so they count an archived repository from its rows of the last seven
+days, and a range that ended more than a week ago leaves the archived ones out
+there. Prometheus holds only what the running collector pushes, so it has no
+such row to leave out. Picking repositories
+counts those alone. Each repository counts once, by its full name: two owners'
+repositories of the same name are two, and one archived while the collector
+runs is not counted under both its live row and its archived one. The
+repository count beside the sums is GitHub's own count of the account's public
+repositories, which is a different set: it has the public forks the default
+filter leaves out, and none of the private repositories the sums include.
+
+The [card](/ghchronicle/card/) adds up `gh_repo` alone, so its stars and forks
+leave out the archived repositories the default filter sets aside, which these
+sums count. On the account this was measured on, on 2026-09-27, the default
+filter set aside seventeen, holding 80 stars and 24 forks.
 
 ![The Overview row: the repository picker and the 90 day range across the top, the ghchronicle badge with its Docs and Source buttons, then four tile groups reading 5 repositories with 350 stars and 51 forks, 37.5 thousand views with 21.1 thousand unique visitors and 19.6 thousand clones, 117 followers and 58 following with 4 sponsors and 2 sponsored, and an account with 3.22 thousand contributions over 7.78 years](../../../assets/dashboards/overview.png)
 
@@ -58,16 +159,23 @@ was read against, one repository was cloned 135,683 times in a fortnight by
 itself is two panels of the Audience section. The capture above predates that
 change and still reads "clones".
 
-Reads `gh_account`, `gh_repo`, `gh_traffic` and `gh_contributions_total`.
+Reads `gh_account`, `gh_repo`, `gh_repo_total`, `gh_traffic` and
+`gh_contributions_total`.
 
 ## Lifetime
 
 Six numbers that are true since the account began, in one panel, and one row
 per repository with its whole life in it: pull requests merged and reviewed
 ever, commits ever, issues opened, what was merged in other people's
-repositories and what was commented there.
+repositories and how many threads were commented on there.
 
-![The Lifetime section: a tile group reading 1.18 thousand pull requests merged, 386 reviewed, 6.68 thousand commits, 148 issues opened, 27 merged elsewhere and 96 comments elsewhere, the table of every repository ever with commits, merges, issues, releases, stars, branches and tags, and below it the repositories created, the single archived repository and workflow runs ever as a bar per repository](../../../assets/dashboards/lifetime.png)
+![The Lifetime section: a tile group reading 1.18 thousand pull requests merged, 386 reviewed, 6.68 thousand commits, 148 issues opened, 27 merged elsewhere and 96 comments elsewhere, the table of every repository ever with commits, merges, issues, releases, stars, branches and tags, and below it the repositories created, the single archived repository and a bar of workflow runs per repository](../../../assets/dashboards/lifetime.png)
+
+The last tile counts threads rather than comments, each issue or pull request
+once however many comments the account left on it, and only in repositories it
+does not own, the same elsewhere as the tile beside it. The capture above
+predates both: its tile reads "Comments elsewhere", and its 96 included threads
+in the account's own repositories.
 
 Every other section counts rows inside the dashboard range. These do not:
 GitHub counts them itself, in one search request or one GraphQL field each, and
@@ -79,15 +187,41 @@ that would open more than its file limit, forty thousand where this was
 measured, and "how many ever" from a row per fact is exactly that query.
 
 "Every repository, ever" lists every repository the picker holds, forks and
-archived ones included, since that is what the title says. It is ranked by
+archived ones included when the sweeps collect them, since that is what the
+title says. It is ranked by
 commits, which on an account with forks of busy projects means somebody else's
 history outranks everything the account wrote: 370,296 commits against 3,385
 where this was read. So the fork and archived flags are columns, and the table
 opens sorted by the first of them and then by commits, which puts the account's
 own repositories on the first screen and the forks under them without leaving
-one out.
+one out. With All selected it lists the archived repositories the default
+filter sets aside as well, with their current counts, whether or not the picker
+offers them: a sweep writes them no `gh_repo` row, which is what the picker
+lists, but the same row of each is read again on every `totals` sweep. One the
+configuration no longer collects is left out, as on the Overview, and
+Elasticsearch and Graphite apply the Overview's seven-day rule here too: a range
+that ended more than a week ago leaves out the archived repositories the
+default filter sets aside. Each row is the repository's newest in the range,
+one per full name, and not the largest value each column reached in it: stars,
+branches, tags, releases and open issues go down, and a table of peaks gave a
+repository 4 stars from a backfill's row nine days old where GitHub and its
+newest row said 3. A repository archived inside the range has rows from before
+the archive and after it, and is still one row in every store. Four of them
+flag it archived; Graphite keeps the commits alone, with no fork or archived
+column. Elasticsearch keeps an archived row only from the last seven days, so a
+repository archived inside a range that ended more than a week ago is listed
+there from its rows before the archive, as not archived.
 
-Reads `gh_account_total` and `gh_repo_total`.
+Under the table, the repositories created and the repositories archived, each
+dated when it happened rather than when a sweep noticed it, and the workflow
+runs GitHub still holds for each repository, from the run listing's own total,
+which since October 2026 is no longer every run ever: on 2026-10-11 every
+repository's fell, one from 4,527 to 19, and of the runs before that day GitHub
+lists only the newest of each workflow, why is not known. The runs the stores hold outlive
+GitHub's and are the `gh_workflow_run` rows of Continuous integration.
+
+Reads `gh_account_total`, `gh_repo_total`, `gh_repo_created`,
+`gh_repo_archived` and `gh_workflow_run_total`.
 
 ## Audience
 
@@ -134,15 +268,29 @@ taken back can stay in it, so it can also sit above: only a backfill that
 reaches back to its day lowers that day, and only while the day holds another
 star. Recent stars names people, so it reads `gh_star`, and a repository whose
 list is hidden has its stars in the two panels above it and no names there.
+Two stars given to one repository in the same second are one row naming both,
+as two forks of one second are in the Forks table: since 2.12.0 the stargazer
+and the fork's owner are fields, and a stored row carries no id that could give
+each its own instant.
 Prometheus still counts Stars gained and Recent stars from the stargazer list,
 so only where the token may read it, while its Stars over time is the current
 count of every repository; in Graphite and Elasticsearch the curve is the
 repositories' star count as each sweep read it, and starts the day the collector
-did.
+did. Neither the curve nor Stars by repository holds the archived repositories
+the filter sets aside, which the Overview's Stars counts: on 2026-12-08 that
+read 481, the 402 of the 56 repositories collected and 79 of the 17 archived.
 
-Forks over time is a running count as well, from `gh_fork`, each fork dated when
-it was made, so it too reaches back past the day the collector started rather
-than beginning at the first snapshot. Both curves are drawn to both edges of the
+Forks over time is a running count as well in InfluxDB and PostgreSQL, from
+`gh_fork`, each fork dated when it was made, so it too reaches back past the day
+the collector started rather than beginning at the first snapshot. It counts the
+forks GitHub counts, adding up `forks`, which is 1 for a fork listed and not
+`hidden` and which a row of two forks of one second adds up: a fork deleted
+since, or one of an account GitHub hides, keeps its row and leaves the curve,
+which can sit one or two below GitHub's count, since that also counts forks no
+list shows. Before 2.12.0 it counted every fork row ever written, 22 above
+GitHub's counts over six repositories on 2026-12-14. Forks gained over time and
+the Forks table count the same forks. The other three draw the fork count each
+sweep read, from the day the collector or the exporter started. Both curves are drawn to both edges of the
 range: a running count over dated rows has a point only where a row is, so a
 fork curve over a quiet month was a line from the first fork to the last and
 blank on either side, which reads as collection having stopped. Each end carries
@@ -150,7 +298,7 @@ a bucket of zero, so the line holds its value to the end of the range.
 
 ![The Stars and forks section over a range from mid-June to mid-September: Stars gained over time as daily bars stacked by repository for cli, docs-site, edge-cache, parser and telemetry, the busiest days at four; Stars over time as one line climbing slowly to 350, its legend reading a mean of 309 and a max of 350; Stars by repository as horizontal bars, telemetry 148, cli 89, parser 62, edge-cache 37 and docs-site 14; Recent stars as a table of user, moment and repository, the newest given on 12 September; and Forks over time climbing slowly to 51, with a mean of 47](../../../assets/dashboards/stars-and-forks.png)
 
-Reads `gh_star_day`, `gh_star` and `gh_repo`.
+Reads `gh_star_day`, `gh_star`, `gh_fork` and `gh_repo`.
 
 ## Contributions
 
@@ -170,8 +318,10 @@ and five to six down where the profile's is three both ways; the four greens
 are GitHub's dark theme read off that page the same day, over the gray of an
 empty day; three rows are named,
 Monday, Wednesday and Friday, as the profile names them; and the shade is the
-fifths of the busiest day of the year, the rule that reproduced all 366 of the
-profile's squares when applied to GitHub's own counts. The panel keeps that
+fifths of the busiest day of the year, close to the rule the profile draws by
+and not the same, since GitHub does not publish its thresholds: applied to
+GitHub's own counts on 2026-12-08 it shaded 359 of the profile's 367 squares
+alike. The panel keeps that
 year whatever the dashboard range is set to, the way the profile's grid is
 always a year: at five years the same 53 columns would be 262 of six pixels,
 and at a week two bars. Three things a core Grafana panel cannot copy. The
@@ -187,13 +337,18 @@ and where the panel sits on the dashboard it stretches into a tall bar when
 maximized, 27 by 67 pixels in a 1920 by 900 window and 27 by 84 in a taller one.
 And a tooltip naming the day and the count, since the cell is colored by the
 value it carries, so that value has to be the shade and a column is a week. The two punch cards are current state rather than history: every
-sweep writes the whole grid again, so a sum over a range counts every sweep and
-what the panels are read for is the shape.
+sweep writes the whole grid again, a point per weekday and hour, so a sum over a
+range would count every sweep. Each panel adds up every cell of each
+repository's newest grid in the range, by hour or by weekday, and what the
+panels are read for is the shape. Graphite keeps each cell as a series of its
+own, so a cell a rewritten history emptied keeps its last count there, where
+the SQL stores and Elasticsearch read only the newest grid.
 
 ![The Contributions section: contributions per day, the contribution calendar drawn as GitHub's own grid for the last year with its Mon, Wed and Fri labels, the contribution mix at 70.1 percent commits, commits per week with own commits overlaid, the totals table, the hour of day histogram peaking in the afternoon, the weekday bars, commits by repository, the five year table, commits per day by repository, and the bar chart splitting the commits the profile hides into yours and other people's, public and private](../../../assets/dashboards/contributions.png)
 
-Reads `gh_contribution_day`, `gh_commits_week`, `gh_contributions_total`,
-`gh_commit_punchcard`, `gh_contribution_repo` and `gh_contribution_year`.
+Reads `gh_contribution_day`, `gh_contribution_day_repo`, `gh_commits_week`,
+`gh_contributions_total`, `gh_commit_punchcard`, `gh_contribution_repo` and
+`gh_contribution_year`.
 
 ## Pull requests and issues
 
@@ -205,108 +360,271 @@ repository and by reviewer. An item still open is written once per day for as
 long as it stays open, and those rows stay when it closes, so the dated panels
 count the open ones as distinct numbers under "Open that day" and draw them as
 a line beside the stack of what closed, and the "open the longest" tables read
-each item from its newest row.
+each item from its newest row. Each keeps the twenty-five open longest, the
+longest first; Prometheus, which holds no single pull request, lists the
+twenty-five repositories whose open pull requests have waited longest on
+average. Elasticsearch can keep the top values only inside each repository's
+bucket, so it keeps each repository's longest open and the table cuts them to
+twenty-five; before 2.6.1 it kept the twenty-five of each repository with the
+most rows, which in a repository with more open items than that could be any.
+In the InfluxDB, PostgreSQL and Elasticsearch dashboards, "Open issues the
+longest" also shows each issue's status in its repository's issue statuses
+(Backlog, In progress), as of its newest row, since GitHub keeps no history of
+a status; the cell is empty on a row a release before 2.12.0 wrote. Graphite,
+which keeps no string beside a number, has no Status column, and Prometheus,
+which holds no single issue, has no such table.
 
-![The Pull requests and issues section: a tile group reading 467 pull requests merged, 10.3 hours to merge, 9.81 hours to a first review, 137 issues closed, 1.75 days to close one and 75 lines per pull request, pull requests and issues per day split by state, time to merge and pull request size over time, the largest merged pull requests with their titles, associations and labels, pull requests by author, the per repository table, the reviewer table led by review-bot at 209 reviews, reviews per day, the two open the longest tables, review threads per day split into bot and human, and the review debt table](../../../assets/dashboards/pull-requests-and-issues.png)
+![The Pull requests and issues section: a tile group reading 462 pull requests merged, 9.60 hours to merge, 9.81 hours to a first review, 150 issues closed, 1.93 days to close one and 77.5 lines per pull request, pull requests and issues per day split by state, time to merge and pull request size over time, the largest merged pull requests with their titles, associations and labels, pull requests by author, the per repository table, the reviewer table led by lukas-berg at 185 reviews, reviews per day, the two open the longest tables, review threads per day split into bot and human, and the review debt table](../../../assets/dashboards/pull-requests-and-issues.png)
 
 <Aside type="caution" title="Read the review wait carefully">
   The tile counts the first review by somebody other than the author and other
-  than a bot, so on an account reviewed by bots alone it reads "no human
-  review" rather than the bots' few seconds. It is named for that, because "Time to first
-  review" over No data read as nothing having been reviewed at all: measured
-  here on 2026-09-17, 703 of 825 pull requests in a fortnight had a first
-  review and none of them had one from anybody else, and the field holds
+  than a bot, so on an account reviewed by bots alone it reads "no human review"
+  rather than the bots' few seconds. It is named for that, because "Time to
+  first review" over No data read as nothing having been reviewed at all:
+  measured here on 2026-09-17, 703 of 825 pull requests in a fortnight had a
+  first review and none of them had one from anybody else, and the field holds
   fourteen rows in the whole store. Nine pull requests in ten had a bot review
-  inside a minute; the Reviewers table shows that, with each bot marked
-  as one and the author's own replies as one row.
+  inside a minute; the Reviewers table shows that, with each bot marked as one
+  and the author's own replies as one row.
 </Aside>
 
-<Aside type="note" title="The lists of what to do next leave out what cannot be done">
-  "Open the longest", "Open issues the longest", "Workflows that never ran" and
-  "Stale branches" are the four panels that read as a queue of work. On an
-  account with 17 archived repositories and 22 forks of other people's
-  projects, all four were won by rows nothing can be done to: the eight oldest
-  open pull requests were dependabot's in two archived repositories, every
-  workflow that had never run was in an archived one, and 1,083 of 1,208
-  branches were a fork's. So the two SQL dashboards join each row's repository
-  to `gh_repo`, the one measurement carrying the fork and archived flags, and
-  leave the archived out of the first three and both the archived and the forks
-  out of the branches; the first three keep a Fork column, because a fork's
-  pull request is still one that can be merged. Prometheus, Graphite and
-  Elasticsearch have no join, so there the rows stay and each panel says so.
+<Aside
+  type="note"
+  title="The lists of what to do next leave out what cannot be done"
+>
+  "Open the longest", "Open issues the longest", "Workflows idle in the range"
+  and "Stale branches" are the four panels that read as a queue of work. On an
+  account with 17 archived repositories and 22 forks of other people's projects,
+  all four were won by rows nothing can be done to: the eight oldest open pull
+  requests were dependabot's in two archived repositories, every workflow with
+  no run in the range was in an archived one, and 1,083 of 1,208 branches were a
+  fork's. So the two SQL dashboards join each row's repository to `gh_repo`, the
+  one measurement carrying the fork and archived flags, and leave the archived
+  out of the first three and both the archived and the forks out of the
+  branches; the first three keep a Fork column, because a fork's pull request is
+  still one that can be merged. Prometheus, Graphite and Elasticsearch have no
+  join, so there the rows stay and each panel says so.
 </Aside>
 
-Reads `gh_pull_request`, `gh_pull_request_review` and `gh_issue`.
+Reads `gh_pull_request`, `gh_pull_request_review`, `gh_review_thread`,
+`gh_issue` and, for the archived and fork flags, `gh_repo`.
 
 ## Continuous integration
 
-Fourteen panels: run count, success rate over the runs that succeeded or
-failed, the canceled and skipped runs beside it, run duration, queue wait,
+Fifteen panels: run count, success rate over the runs that succeeded or
+failed, a run that timed out or that GitHub could not start, a
+`startup_failure`, being a failure as GitHub shows it, the canceled and skipped runs beside it with any an earlier release
+stored while it waited for approval and every failure that ran no job, run
+duration, queue wait,
 artifact storage and cache size, all seven as one group; then the same figures
 over time, the workflows, the slowest jobs and the slowest steps, and then the
-six that say what to do about it: minutes spent on runs that failed, the
-workflows that keep failing, the steps that fail rather than the jobs, the
-workflows declared and never run, the artifacts created over time, and how much
-of the artifact storage was actually counted.
+seven that say what to do about it: the time spent on runs that did not
+succeed, the workflows that keep failing, the jobs that passed on a re-run,
+the steps that fail rather than the jobs, the workflows declared with no run in
+the range, the artifacts created over time, and how much of the artifact
+storage was actually counted.
 
-![The Continuous integration section: a tile group reading 1.51 thousand runs, a 90.2 percent success rate, 84 undecided runs, 15.2 minutes per run, 34 seconds of queue wait, 141 mebibytes of artifacts and 3.08 gibibytes of cache, runs per day by outcome, run duration and queue wait over time, artifact storage over time with a line per repository, and the workflows, slowest jobs, slowest steps, minutes spent on failed runs, repeatedly failing workflows, failing steps and artifact tables](../../../assets/dashboards/continuous-integration.png)
+![The Continuous integration section: a tile group reading 1.43 thousand runs, an 89.0 percent success rate, 71 undecided runs, 15.3 minutes per run, 35 seconds of queue wait, 141 mebibytes of artifacts walked and 3.08 gibibytes of cache, runs per day by outcome, run duration and queue wait over time, artifact storage over time with a line per repository, the workflows, slowest jobs and slowest steps tables, the time on unsuccessful runs per repository beside the workflows that keep failing, each named by its file, the jobs that passed on a re-run led by Benchmark in edge-cache with 4, the failing steps beside the two workflows idle in the range, one of them disabled, artifacts created per day and the artifact counts](../../../assets/dashboards/continuous-integration.png)
+
+A `startup_failure` is a workflow file GitHub could not start, which runs no
+job and fails at once: production held 350 of them over the thirty days to
+2026-12-09, 307 of them one repository's labeler, and up to 2.11.0 the success rate
+left them out of both its halves, reading 94.3 % where it reads 92.1 with them
+(92.9 against 92.1 over ninety days). Every panel that tells the failures apart
+counts it, and a run that timed out, as one: "Workflows that keep failing",
+"Time on unsuccessful runs" and "Commits behind a red branch" already did. It
+is never a failure that ran no job, which is the `failure` conclusion's alone:
+none of those 350 rows carries `jobless` true. "Runs by outcome over time"
+keeps GitHub's word for each conclusion and draws the three failures in shades
+of red. The two other conclusions GitHub documents for a run, `neutral` and
+`stale`, fail nothing: a neutral check passes a required status check, and
+stale is what GitHub concludes of a check left incomplete for 14 days. They
+were in neither half of the success rate either while the other panels counted
+them as failures, and they are undecided now in every panel, beside the
+canceled and skipped runs. Production has never held a run of either.
+
+The Workflows table lists in the two SQL stores and Prometheus the thirty
+workflow files with the most runs in the range, one row per file of each
+repository. It counts every run in the range under Runs, whatever its
+conclusion, and under Not successful every one of those that did not conclude
+success: the failures, and as well the runs that decided nothing, canceled,
+skipped, concluded neutral or stale, stored while they waited for approval or
+failed without running a job, which the success rate leaves out of both its
+halves. So Not successful over Runs is every run that did not pass, not what
+the success rate leaves. Duration is the median time from a run's start to its
+end, without the failures that ran no job, whose time was a wait; in Prometheus,
+whose exporter keeps a mean per series and no single run's time, it is the mean
+of the row's conclusions' means, each weighing the same. Elasticsearch
+takes the thirty workflow file names with the most runs across every
+repository and splits each by the repositories that have it, so a name many
+repositories share is as many rows, and draws a success rate in place of Not
+successful, the share of every run of the row that succeeded. Graphite counts
+under Runs only the runs that carry a duration and has no Not successful
+column.
 
 Queue wait is a job-level number. The run-level figure folds the wait into the
 duration, so a run that took twenty minutes because one job waited eighteen for
 a runner looks identical to one that spent eighteen executing.
 
+Every median of the InfluxDB and PostgreSQL dashboards is exact, so four jobs
+that waited 30, 35, 60 and 65 seconds read 47.5 in both, where the estimate
+InfluxDB used to answer with read 52. The 95th percentile of the run duration
+and the 90th of the time to merge are still estimates in InfluxDB, since
+InfluxDB 3 Core has no exact percentile before 3.9.0, and both panels say so.
+
 Two of these are the ones worth looking at first. "Workflows that keep failing"
 is not about flakiness: measured, two workflows had failed on every single run
-they ever had, dozens of runs apiece, and nobody had switched them off.
-"Workflows that never ran" is the other side of the same question, and it needs
-both `gh_workflow` and `gh_workflow_run`, which is why it is the one panel here
-that only the two SQL stores can answer.
+they ever had, dozens of runs apiece, and nobody had switched them off. It
+lists a workflow once it has failed more than three times in the range, a
+failure being any conclusion but success, a timeout and a startup failure
+among them, and all five stores ask that same
+question. A run canceled by concurrency or skipped by its own condition decided
+nothing and is left out of both counts: until 2.8.1 it was a failure, and a
+workflow skipped 349 times in 350 and never failed read 99.7 %. So is a run
+GitHub concluded neutral or stale, a failure here until 2.11.0. So is a run an
+earlier release stored while it waited for approval, which ran nothing, and was
+a failure until 2.11.0, and so is a failure that ran no job. That is what GitHub
+makes of a fork's pull request run nobody approved: it expires the run after 30
+days of waiting, or concludes it when the pull request is closed, as a failure
+that ran nothing, which releases before 2.11.0 wrote as a failure lasting the
+whole wait. Each store tells it by the run's `jobless` field, true on a failure
+whose job listing named no job, and "Runs by outcome over time" draws it as
+its own series, "ran no job". Its duration is left out of "Run duration", "Run
+duration over time" and the Workflows table in InfluxDB and PostgreSQL, where a
+row an earlier release wrote keeps the wait once a backfill rewrites it; in
+Graphite it stays. A failure written before 2.11.0 has no `jobless` and counts
+as the failure GitHub reports until a backfill of `actions` reads it again. A
+table only earlier releases wrote has no `jobless` column, and InfluxDB and
+PostgreSQL refuse a query that names a column the table lacks, so the panels
+read it where it may be missing: InfluxDB through a union by name that gives
+the column a NULL where the table has none, PostgreSQL through the row as
+JSON. That union needs InfluxDB 3 Core or Enterprise 3.4 or later: 3.0.3 to
+3.3.0 refuse it whatever the store holds, "UNION ALL BY NAME not implemented",
+so there the success rate, "Undecided runs" and "Run duration" tiles, "Runs by
+outcome over time", "Run duration over time", the two Workflows tables and
+"Commits behind a red branch" are refused (measured on 2026-12-09; 3.4.0, 3.8.3
+and 3.12.3 answer them). 3.4 is the oldest release every panel of the InfluxDB
+dashboard answers on. Graphite's Workflows table counts the
+runs that carry a duration, which a run 2.11.0 wrote that ran no job does not;
+one an earlier release wrote keeps the wait there after a backfill rewrites
+it, since Graphite never drops a series, and is counted with it. The Workflow column is the file's name, without the
+`.github/workflows/` every one of them shares, in the two SQL stores.
+"Workflows idle in the range" is the other side of the same question. It follows
+the dashboard's range, so a workflow that runs on a release or once a month is
+listed whenever the range holds no run of it, and widening the range is what
+tells an idle workflow from one that does not run. It goes back only as far as
+the runs collected, and a reusable workflow has no run of its own when another
+workflow calls it. It needs both `gh_workflow` and `gh_workflow_run`, a join
+only the two SQL stores can make.
+
+"Time on unsuccessful runs" was "Minutes spent on failed runs" until 2.9.0,
+and it counts a canceled run as wasted, since its time was spent and nothing
+came of it. The two SQL stores add up runner time: the jobs of each run, under
+how the run's newest attempt ended. A run's own duration is the time from its
+start to its end, so a run of twenty parallel jobs counted once, and over thirty
+days one repository read 34,568 minutes that way where its jobs ran 213,223 and
+GitHub billed 230,613. A job no runner took is left out, which is every skipped
+job and a canceled one that never got a runner: the runner tells them apart,
+and the steps cannot, because GitHub serves no steps for the jobs of old runs.
+A re-run of the failed jobs lists the ones that had already passed again, and
+those copies count once. Elasticsearch, Graphite and Prometheus cannot join the
+jobs to their run and keep the elapsed time, and each says so.
+
+"Jobs that passed on a re-run" lists the jobs that failed in one attempt of a
+run and passed in a later one, which is the same commit tried again, with the
+share of the job's runs that went that way and a link to the attempt that
+failed. Only failure and success decide. It is not proof of a faulty test, since
+a job also passes on a re-run when a service it needed came back, and a summary
+job that repeats the others' result is listed too. Only the two SQL stores can
+compare the attempts inside each run and count the result per job, so the other
+three show a note: Elasticsearch keeps the run and the attempt on every job but
+cannot carry that comparison from a run's bucket up to the job, Graphite has the
+attempt in the path but the run only as a value, which nothing groups by, and
+Prometheus keeps neither.
 
 "Artifact storage counted" exists because the total is a floor. GitHub reports how many artifacts a repository has, the collector
 records how many it actually walked, and when the second is smaller the live
-size is short: on one repository here, by a factor of fifty six. It carries a
-third count, the live artifacts among the ones walked, because GitHub's own
-total includes the ones it has already expired and the size does not. The tile
-at the top of the section is named for what it is over, and every panel that
-shows the size either shows those counts or says in its description that it is
-a floor.
+size is short: on one repository here, by a factor of fifty six before late
+September 2026, and on 2026-12-14 another's walk still stopped at 500 of the
+12,483 artifacts it holds. A sweep's walk
+stops at five pages, five hundred artifacts, and any walk stops sooner when a
+page of the listing fails, the pass keeping what it had read, so either can
+leave it short. It carries a third count, the live artifacts among the ones
+walked, because before late September 2026 GitHub's own total included the ones
+it had already expired and the size did not; since then the two agree on
+github.com, save an artifact read between its expiry and its deletion, and the
+declared series breaks there. The counts come from each repository's newest row, the one
+the tile reads, so a fuller walk earlier in the range cannot hide a short one. The
+tile at the top of the section is named for what it is over, and every panel
+that shows the size either shows those counts or says in its description that
+it is a floor.
 
 Reads `gh_workflow_run`, `gh_workflow_job`, `gh_workflow_step`, `gh_workflow`,
-`gh_artifact`, `gh_artifact_total` and `gh_actions_cache`.
+`gh_artifact`, `gh_artifact_total`, `gh_actions_cache` and, for the archived
+and fork flags, `gh_repo`.
 
 ## Code
 
 Commits, lines added and removed, the share of signed commits, lines changed
-over time, repository activity by kind, commits by author and by signature, and
-the force pushes with who made them and on which branch.
+over time, repository activity by kind, commits by author and by signature, the
+force pushes with who made them and on which branch, and who else contributed.
 
-![The Code section: a tile group reading 752 commits, 49.0 thousand lines added, 20.0 thousand removed and 55.6 percent signed over the last 90 days, lines added and removed per day, repository activity by kind, the commits by author table, commits by signature, the force push table, commits per day by gate state, the table of checks that are not Actions, and the table of commits sitting behind a red branch](../../../assets/dashboards/code.png)
+![The Code section: a tile group reading 729 commits, 47.1 thousand lines added, 19.1 thousand removed and 58.4 percent signed over the last 90 days, lines added and removed per day, repository activity by kind, the commits by author table, commits by signature, the force push table, commits per day by gate state, the table of checks that are not Actions, and the table of commits sitting behind a red branch](../../../assets/dashboards/code.png)
 
 `signature` separates `unsigned`, meaning there was no signature at all, from a
 signature that failed to verify. They are different facts and the bar chart
 keeps them apart.
 
+"Commits by author" groups by `commit_author`, the account GitHub matched the
+commit's email to when it was last read, or the name git recorded when it
+matched none, so a commit GitHub stops matching moves from one row to the other
+instead of counting in both. Graphite keeps the author in the path, as it was
+before 2.12.0, and counts such a commit under both. Until `-migrate -yes`
+reshapes a store, InfluxDB 3 and PostgreSQL read the author of a row written
+before the upgrade from its old tag, and Elasticsearch leaves such a row out of
+the table.
+
 The last three panels are about the gate rather than the code. "Commits by gate
 state" is not the same claim as a workflow run failing: a run says one job
 failed, the rollup says the commit itself came out red, and on the measured
-account twenty seven of fifty commits on the default branch did. "Checks that
+account twenty seven of fifty commits on the default branch did. GitHub forgets
+the checks of older commits, so a commit older than a month that it answers
+without them carries no gate, and the chart draws it as `unknown` in InfluxDB
+and PostgreSQL where no store held its gate before, and in Elasticsearch, which
+loses the gate it held; Prometheus and Graphite leave it out. "Checks that
 are not Actions" holds what the two sections above cannot see, the code quality
-service and the dependency bot. And "Commits behind a red branch" joins
-the two by commit hash, which is the one panel that justifies storing
-`oid` and `head_sha` at all.
+service and the dependency bot. And "Commits behind a red branch" joins the
+commits and the runs by commit hash, which is the one panel that justifies
+storing `oid` and `head_sha` at all. GitHub marks a commit red when a check was
+only canceled, so that table lists a commit only where a run failed: it ended in
+any conclusion but success, canceled, skipped or waiting for approval, and not
+as a failure that ran no job, or it was canceled with a failed job in it. A run counts once however often it was re-run. Each row opens
+the commit, and its Run link and run number are the newest failed run's.
+
+"Outside contributors" is who else wrote the account's repositories, by
+GitHub's own contributors list: each account's commits on the default branch
+over the repository's whole life, in each repository's newest daily read of the
+range, the twenty five with the most. GitHub's apps and the account itself are
+left out, and so are forks, whose list is their upstream's. A row is the
+contributor's GitHub id, so in the stores that keep rows an account renamed
+stays one row under its newest login. Prometheus holds the login as a label, a
+value of the series and not its key, so there too a renamed account is listed
+under its newest login from the first sweep that lists it. In
+Graphite, which keeps no strings, a row names that id rather than the login,
+and the apps and the account are in it.
 
 <Aside type="caution" title="This section keeps its own range">
   The six panels over `gh_commit` are pinned to ninety days whatever the range
-  picker is set to, and Grafana says so beside each title. One row per commit
-  is one Parquet file per commit in InfluxDB 3 Core, which refuses a query that
-  would open more than forty thousand: measured, a range of 270 days opened
-  just under that limit and answered, 300 days was refused, and the refusal
-  reaches the reader as an empty panel rather than as an error. Ninety days
-  opens a third of the limit, which leaves room for the history to keep
-  growing.
+  picker is set to, and Grafana says so beside each title. One row per commit is
+  one Parquet file per commit in InfluxDB 3 Core, which refuses a query that
+  would open more than forty thousand: measured, a range of 270 days opened just
+  under that limit and answered, 300 days was refused, and the refusal reaches
+  the reader as an empty panel rather than as an error. Ninety days opens a
+  third of the limit, which leaves room for the history to keep growing.
 </Aside>
 
-Reads `gh_commit`, `gh_commit_check`, `gh_workflow_run` and `gh_repo_activity`.
+Reads `gh_commit`, `gh_commit_check`, `gh_workflow_run`, `gh_workflow_job`,
+`gh_repo_activity` and `gh_contributor`.
 
 ## Planning and community
 
@@ -332,7 +650,11 @@ the account by more than an order of magnitude when this was measured. Beside
 the per-repository count of discussion comments, the comments themselves: every
 one left in a discussion of somebody else's repository, newest first, with
 whether the maintainer accepted it as the answer and a link to the comment in
-its thread.
+its thread. Both read one row per comment in every store, accepted when any of
+its rows says so, since a store written before 2.6.1 and since can hold a
+comment in more than one row, for the reason
+[How to read the tables](/ghchronicle/collectors/measurements/#how-to-read-the-tables)
+gives.
 
 Reads `gh_label`, `gh_milestone`, `gh_fork`, `gh_discussion`, `gh_issue_event`,
 `gh_issue_comment` and `gh_discussion_comment`.
@@ -341,12 +663,22 @@ Reads `gh_label`, `gh_milestone`, `gh_fork`, `gh_discussion`, `gh_issue_event`,
 
 The webhook failure rate, deliveries by status code, the endpoints ranked by
 failures, the rulesets and the deploy keys with how long each has gone unused.
+Under those, the configured webhooks, the environments, the stale branches, the
+branch protection rules, each ruleset's rules with who may bypass them, when
+each ruleset was changed, and the deployments over time and by environment.
 
-![The Delivery and access section: a 20.1 percent webhook failure rate gauge, deliveries per hour by status code, the endpoint table showing legacy.example.net failing most of its deliveries, the rulesets table, the deploy keys table, the text panel about failed job output, the configured webhooks, the environments and stale branches tables, branch protection rules per repository, ruleset rules with their bypasses, ruleset changes, deployments per day by environment, and the deployments by environment table](../../../assets/dashboards/delivery-and-access.png)
+![The Delivery and access section: a 21.2 percent webhook failure rate gauge, deliveries by status code over time, the endpoint table showing legacy.example.net failing most of its deliveries, the rulesets table, the deploy keys table, the text panel about failed job output and where to switch it on, the configured webhooks, the environments and stale branches tables, branch protection rules per repository, ruleset rules with their bypasses, ruleset changes, deployments per day by environment, and the deployments by environment table](../../../assets/dashboards/delivery-and-access.png)
 
 Webhooks fail silently. Measured, one hook had been answering 403 for
 seventy-eight of its last hundred deliveries and nothing anywhere said so. Only
 the host of a webhook URL is stored, because the path usually carries a secret.
+
+The rulesets table lists each repository's Actions policies too, as target
+`actions`: which events and actors may start which workflows, which GitHub
+keeps apart from the other rulesets and gives no history. A policy carries no
+bypass actors, so its rules have empty bypass cells in the table of ruleset
+rules, and no row there in Graphite and Prometheus, whose table reads a rule
+from its bypass count alone.
 
 One panel is text in the exported files, "Where failure output went",
 because the output of a failed job is text and belongs in a log store, and an
@@ -367,8 +699,29 @@ exactly the interesting row. "Environments" asks the deploy key question about
 deployment targets: one environment here had not been touched in one thousand
 one hundred and seventy seven days.
 
-Reads `gh_webhook_delivery`, `gh_webhook`, `gh_ruleset`, `gh_deploy_key` and
-`gh_environment`.
+"Stale branches" lists each repository's newest list in the range. The list is
+written once a day, and until 2.9.0 the table kept every branch any day of the
+range had held, so a deleted branch stayed until its last row left the range:
+over thirty days, 560 rows where the newest lists held 178. A branch deleted
+since the day's pass stays until a later day's pass, and a day read twice
+holds every branch either read listed. Elasticsearch reads the same
+newest list; Graphite cannot find it and keeps the branches listed in the two
+days before the end of the range; Prometheus keeps a deleted branch until the
+exporter drops it a day later, or, through the OTLP sink, until the collector
+restarts.
+
+"Deployments by environment" gives, beside how many deployments each
+environment took and the median time to the status that concluded each, the
+median time the environment's rules held a deployment, reviewers or a wait
+timer, as Waited, and the median time it then waited for a runner, as Queued,
+both read from the deployment's own statuses since 2.12.0. A deployment held at
+an approval that never concluded has neither. Prometheus gives the mean of each
+instead of the median, and Graphite neither.
+
+Reads `gh_webhook_delivery`, `gh_webhook`, `gh_ruleset`, `gh_ruleset_rule`,
+`gh_ruleset_version`, `gh_deploy_key`, `gh_environment`, `gh_branch`,
+`gh_branch_protection`, `gh_deployment` and, for the archived and fork flags
+of the stale branches, `gh_repo`.
 
 ## Releases
 
@@ -385,42 +738,159 @@ each asset actually gained. A day of that on the measured account showed
 ninety seven per cent of the downloads going to one Linux binary and its
 checksum file, which is an installer rather than a person.
 
-Reads `gh_release` and `gh_release_asset`.
+Under them, Tags lists every git tag of the repositories that are not forks,
+dated when it was set: an annotated tag at its tagger's date, a lightweight one
+at its commit's, the nearest date GitHub keeps for it. Released says whether a
+release of that tag was published, so a tag without one, the Action's moving
+`v2` or a version cut without notes, reads as such. A tag moved to another
+commit is listed where it was last set, except a lightweight tag moved back to
+an older commit, which is listed where it was before, and a deleted tag is still
+listed, since GitHub says nothing of it. Elasticsearch has no Released column and
+lists every row of the range; Graphite counts the tags set per repository, and
+Prometheus the tags each repository holds now.
+
+Reads `gh_release`, `gh_release_asset`, `gh_tag` and `gh_release_published`.
 
 ## Security
 
-Open Dependabot and code scanning alerts, the breakdowns by severity and by
-ecosystem, open alerts over time, the feature table, and the time taken to
-resolve an alert by severity.
+Open Dependabot, code scanning and secret scanning alerts, the breakdowns by
+severity and by ecosystem, open alerts over time, the feature table, and the
+time taken to resolve an alert by severity. Under those, the oldest open
+alerts, the secret scanning alerts, the security settings, the default code
+scanning setup, the workflow token permissions and the secrets with when each
+was last rotated, a deployment environment's among them as kind `environment`,
+named `environment:secret` since one name can be held by two environments. At
+the foot, the security
+advisories in both directions: the ones of these repositories, reports received
+and the maintainers' own, and the ones this account reported in other people's.
 
-![The Security section: the open alerts tile reading 25 from Dependabot and 29 from code scanning, alerts by severity and by ecosystem, open alerts per severity over time, the security feature table with on and off per repository, code scanning runs per day by tool, the time to resolve table with each advisory and its CVSS, the resolved scanning alerts, scan results by tool, the oldest open alerts, the security settings and default code scanning setup tables, workflow token permissions, and the secret rotation table](../../../assets/dashboards/security.png)
+![The Security section: the open alerts tile reading 25 from Dependabot and 29 from code scanning, alerts by severity and by ecosystem, open alerts per severity over time, the security feature table with on and off per repository, code scanning runs per day by tool, the time to resolve table, newest resolution first, with when each alert was raised, its advisory and its CVSS, the resolved scanning alerts, scan results by tool, the oldest open alerts, the security settings and default code scanning setup tables, workflow token permissions, the secret rotation table, the two advisory tables, five received in states from draft to published and fourteen reported in other repositories, the unpublished ones reading (not published), the fixes sent for four of the reported advisories, two merged, one closed and one still open, the closed one and the open one reading (not published), and the rules bypassed or failed on push, each with its rule, ruleset and ref](../../../assets/dashboards/security.png)
 
 The feature table is what tells "no alerts" apart from "the feature is switched
 off". Without `gh_security_feature`, a repository with Dependabot disabled
 looks exactly like one with nothing to fix.
 
 The alert counts are current state, rewritten on every sweep, so every panel
-here takes the newest row of each series and adds those up rather than summing
-the range. Summing the range counts each alert once per sweep: before this was
-fixed the tile read 3.61 thousand where the account had a few dozen.
+that counts open alerts takes the newest row of each series and adds those up
+rather than summing the range. Summing the range counts each alert once per
+sweep: before this was fixed the tile read 3.61 thousand where the account had a
+few dozen. A group among the alerts a sweep reads, with none of them open, has a
+row of 0, so the two breakdowns draw it as a bar of 0; the [measurements
+page](/ghchronicle/collectors/measurements/) says which groups get none. A
+series is a repository by its full name, so two owners' repositories of one name
+are two, as they are in the artifact and cache bytes of "Runs in range" and in
+"Downloads", which add up their newest readings the same way. The feature table
+and the four tables at the foot of the section, the settings, the code scanning
+setup, the token permissions and the secrets, are current state too, and read
+each repository's newest row, so a feature switched off or an alert fixed inside
+the range reads as it stands and not as it was at its highest. Elasticsearch
+does the same by narrowing each series to its newest document and reading that,
+and is the exception in one place, which says so in its description: its curve
+of open alerts takes the largest series of each severity in a bucket rather than
+adding them. Graphite is the exception in three, and says so in each: its
+settings, code scanning setup and token permissions name each row from the path,
+of which a setting's `status`, the setup's `state`, `query_suite` and
+`schedule`, and the `permissions` are part, so a change inside the range is two
+rows, the old one and the new.
 
-The last two panels are new information rather than a different view. Time to
+Two panels are new information rather than a different view. Time to
 resolve a code scanning alert comes from dates that were being downloaded and
 thrown away, so until now only the open count existed; of thirty four alerts on
 one repository, thirty were fixed and three dismissed, and all thirty three
 were invisible. Scan results by tool says what a scan found rather than that it
-ran, which is what explains a jump in the alert count.
+ran, which is what explains a jump in the alert count. "Time to resolve an
+alert" and "Scanning alerts resolved" list the alerts resolved in the range,
+whenever they were raised: an alert's row is dated when it was raised, so both
+read every row whatever the dashboard range and keep the ones whose raised date
+plus their time to resolve falls in it. Until 2.11.0 they read the alerts raised
+in the range, which on 2026-12-08 left out the 33 of 406 Dependabot alerts and
+the 1,297 of 1,636 code scanning alerts that took over a month. Elasticsearch
+and Graphite cannot add a field to a row's date before comparing it with the
+range, so there they still read the alerts raised in it, and say so.
+
+"Oldest open alerts" lists the alert rows that say open, which are not always
+the rows those counts are made of. A sweep writes a row for each of the newest
+hundred alerts of a repository, and a repository with more has its counts taken
+from a read of the open ones alone. So an open alert behind a hundred newer
+ones, raised before the collector started, is counted and not listed. A
+Dependabot alert that leaves the open ones is asked for by number by the next
+sweep, so one fixed behind the newest hundred is written as it is now, and one
+whose advisory GitHub withdrew, which no list returns any more, is written as
+withdrawn; neither stays listed. A code scanning alert fixed while it sat
+behind the newest hundred stays listed as open, until a backfill reads the
+whole list.
+
+"Secret scanning alerts" lists every secret scanning alert still open,
+whatever the dashboard range, and every one raised in the range, open ones
+first: the kind of credential, when it was raised, whether GitHub's last check
+found it still working (Validity), whether it was also found leaked in public,
+whether somebody pushed it past push protection, and how it was resolved. The
+secret is never asked for and where it was found is not stored, so the link,
+on the secret's name, opens the alert, which GitHub shows to the repository's
+admins alone. It is a table of its own and not part of "Oldest open alerts":
+that one is a single statement over both other alert tables, and a branch over
+a table GitHub never gave a row for, which is most accounts', would make the
+whole of it fail in InfluxDB and PostgreSQL. The third value of the open alerts
+tile is its count, read from each repository's newest `gh_security_feature` row
+for secret scanning, which a repository with the feature off writes as 0.
+Prometheus counts the alerts by state and validity, Graphite lists each alert
+from its path with the number of places it was found, and Elasticsearch lists
+the alerts raised in the range alone.
+
+The security settings table lists seven settings per repository: the five
+keys of the repository's own security block, private vulnerability reporting
+and immutable releases. Private vulnerability reporting reads `unavailable` on
+a private or archived repository, where GitHub does not offer it.
+
+"Security advisories" and "Advisories reported" list each advisory once, its
+newest row, whatever the dashboard range: one still in triage or a draft is a
+row a day, and a published or closed one is dated when that happened, so up to
+2.11.0, when they read the range, an advisory published more than a month
+before left the default thirty days, as GHSA-fq4c-jvch-7jr8 had on 2026-12-08.
+Elasticsearch, whose every query the range bounds, keeps a range of thirty years
+of its own on the three tables, which Grafana shows beside the title. Opened is when it was
+reported, to the second, the row's date less how long it has been open, and
+Published or closed is empty while it is neither. Its Summary reads `(not published)` until it is
+published, unless `advisories.unpublished_details` is on, and its link, on the GHSA, opens for its
+author and the repository's maintainers alone until then. Prometheus and
+Graphite cannot list them, an advisory being its state, severity and summary,
+all of them strings, and say so in the panel.
+
+"Fixes sent for advisories" lists each pull request the account opened in the
+private fork of an advisory it reported, read the same way: open is a row a
+day, merged or closed a row dated when that happened. Publishing the advisory
+deletes the fork, and a fix still open then is settled by asking the repository
+whether its head reached its branch: merged if it did, unknown if it did not,
+and its Merged or closed is when the advisory was published or closed. The Title is withheld like a Summary, and the
+link opens the advisory, which outlives the fork.
+
+"Rules bypassed" lists every rule a push walked past, and every one that
+stopped a push, one row per rule at the second of the push, with who pushed,
+to which ref, and the reason GitHub gives. It is the other half of "Ruleset
+rules and bypasses" in Delivery, which says who may walk past a rule. GitHub
+keeps a month of these and shows them only to a repository's admins, so a range
+reaching back past the month the collector has been running is empty, and a
+repository the token does not administer is absent. The Ruleset column is the
+ruleset's name; the row is its id, so a rename does not split it. Prometheus
+counts the rows of the last sweep, a push per rule it broke, and Graphite counts
+the same rows per repository, ruleset id and rule, with no dates. Pushes by one
+actor to one kind of ref in one second are one row in every store.
 
 Reads `gh_dependabot_alert`, `gh_dependabot_alert_item`,
 `gh_code_scanning_alert`, `gh_code_scanning_alert_item`,
-`gh_code_scanning_analysis` and `gh_security_feature`.
+`gh_code_scanning_analysis`, `gh_secret_scanning_alert_item`,
+`gh_security_feature`, `gh_security_setting`,
+`gh_code_scanning_setup`, `gh_actions_policy`, `gh_secret`, `gh_repo_advisory`,
+`gh_advisory_reported`, `gh_advisory_fix` and
+`gh_rule_failure`.
 
 ## Cost
 
 Gross, the part covered by the plan, what was actually billed, Actions minutes,
-cost over time by product, minutes over time by SKU, and usage by repository.
+cost over time by product, minutes over time by SKU, usage by repository, AI
+credits by model, and premium requests by model.
 
-![The Cost section: a tile group reading 360 dollars gross, 249 covered by the plan, 111 actually billed and 21.9 thousand Actions minutes, cost per day by product, minutes per day by SKU, the usage by repository table with SKU, quantity, unit and price, the cache entries by key, and the cache against the ceiling](../../../assets/dashboards/cost.png)
+![The Cost section: a tile group reading 386 dollars gross, 312 covered by the plan, 74.0 actually billed and 22.1 thousand Actions minutes, cost per day by product, minutes per day by SKU, the usage by repository table with SKU, quantity, unit and price, AI credits per day stacked by model, the cache entries by key, and the cache against the ceiling](../../../assets/dashboards/cost.png)
 
 Gross, discount and net are all stored rather than one being derived from the
 others, because net is not always zero and the discount is where a monthly
@@ -432,13 +902,119 @@ same list. A charge that belongs to no repository, which is what a Copilot seat
 is, is left out of that table in every store: it is a row of the bill and not a
 repository called (none). The spend totals above it include it.
 
+AI credits by model is the bill's AI credits again, per day, split by the model
+that spent them rather than by repository, so it is drawn on its own and added
+to nothing: the spend totals already count the same money once. A model Copilot
+picked on its own is named with `Auto:` first, as GitHub names it, and is a
+series apart from the same model picked by hand. The token counts are stored
+but not drawn, since GitHub has only kept them since December 2026 and a column
+no row has written would refuse the panel.
+
+Premium requests by model is the same split of the bill's premium requests, the
+unit Copilot was billed in until GitHub moved to AI credits on 2026-06-01. It
+is a table of the whole history, whatever the range, because that history is
+closed: any recent range would hold none of it. Its rows come from a billing
+backfill, since a sweep reads only the last two months of the bill, and GitHub
+keeps two years of them. A request is not a credit, which is why it is not in
+the chart beside it. Graphite adds up each model's requests over the range and
+not the whole history, and Prometheus has no answer: the exporter skips a
+history that arrives only from a backfill.
+
 The two cache panels are about the ceiling. GitHub caps a repository at ten
 gigabytes and evicts the least recently used entry past it, so the bar is each
 repository against that cap and the panel is read for the distance left; the
 entry table says which key is being thrown away and which has not been touched
-for a week.
+for a week. Each row of that table is one cache of one repository as it stands:
+the rows of the last day in the range the collector read that repository's
+caches, one per ref, added up, so Entries counts the entries GitHub holds and
+not the rows the table read. A ref GitHub evicted keeps its last row in the
+store, and adding each ref's newest row in the range counted it: on the
+account this was checked against, one cache read 128 entries and 9.46 GiB over
+108 refs where the newest day, and GitHub, held 44 and 3.08 GiB over 24.
+InfluxDB, PostgreSQL and Elasticsearch read each repository's newest day.
+Graphite cannot find it, so it reads the last UTC day of the range: its table
+is empty from midnight UTC until the day's first `actions` pass, and it shows
+the size alone, since a Graphite table keeps one column. Prometheus holds the
+value last pushed for each ref, so an evicted ref still counts there until the
+exporter drops it a day later, or, pushed over OTLP, until the process
+restarts.
 
-Reads `gh_billing_usage`, `gh_actions_cache` and `gh_actions_cache_entry`.
+Reads `gh_billing_usage`, `gh_ai_credit_usage`, `gh_premium_request_usage`,
+`gh_actions_cache` and `gh_actions_cache_entry`.
+
+## Organizations
+
+Three tables of each organisation in `targets.orgs`, its people, its
+machinery and its policy, then the GitHub Apps installed on it, its secrets and
+its budgets, then its own bill: what it came to, cost and Actions minutes over
+time by organisation, and usage by repository.
+
+![The Organizations section for two organisations: the people table, acme-oss at 23 members with 4 owners and 18 Copilot seats of which 12 were used, acme-labs at 6 members, the machinery table with repositories, runners, secrets, variables, webhooks, apps, projects and Actions cache, a tile group reading 1.21 thousand dollars gross, 140 covered by the plan, 1.07 thousand billed and 23.2 thousand Actions minutes, cost and Actions minutes per day by organisation, and usage by repository led by acme-oss/website](../../../assets/dashboards/organizations.png)
+
+The people are the members and how many of them own the organisation, its
+teams, the outside collaborators given a repository, the invitations nobody has
+answered, the Copilot seats it pays for against the ones used this cycle, and
+whether it requires two-factor authentication. The machinery is its
+repositories, its self-hosted runners, the Actions secrets and variables its
+repositories share, its webhooks, the GitHub Apps installed on it, its projects
+and what its repositories hold in the Actions cache together. Each row is the
+organisation's newest in the range, since a count goes down when someone
+leaves. Most of these counts answer an owner alone, and an organisation the
+account is only a member of has them empty; in InfluxDB and PostgreSQL a column
+no row has written is refused, so the two tables answer once one organisation
+of the configuration is the account's to own. Graphite draws none of the
+three: it reduces one series to one row, and an organisation is a series per
+number.
+
+The policy is what the organisation allows: which of its repositories may run
+Actions and which actions, whether an action has to be pinned to a full commit
+SHA, what a workflow's token may do and whether it may approve a pull request,
+whose pull requests from a fork wait for approval and whether a private
+repository's fork gets its secrets, how many days logs and artifacts are kept,
+which repositories' releases are immutable, what Dependabot may reach by
+default, and the code security configuration a new repository gets. GitHub
+dates none of these changes, so the row is a daily snapshot. Prometheus draws
+its four numbers, since the exporter carries no words.
+
+The apps table lists each GitHub App installed on an organisation: whether it
+reaches every repository or a selected few and how many that is, how many
+permissions it holds and
+how many of them write, sorted by that, how many webhook events it subscribes
+to, whether it is suspended, and the days since it was installed and since its
+installation last changed. The SQL stores read the apps of the day of each
+organisation's newest reading in the range, so an app uninstalled leaves the
+table the day after, the last one too; Elasticsearch reads each app's newest
+document, so it stays while one is in the range; Graphite keeps how many
+permissions write; Prometheus has no Selection column, since the exporter
+carries no words and as a label it would leave a second row of an app moved
+between every repository and a selected few. The secrets table is the
+twin of Secret rotation in Security for the secrets an organisation shares with
+its repositories, Actions and Dependabot: Last rotated equals Age until
+somebody replaces the value, and Visibility says which repositories may read
+it.
+
+The bill is apart from Cost on purpose. A repository an organisation owns is
+billed to the organisation and not to the account, and somebody else pays it,
+so adding it to the account's spending would misstate both. The panels are the
+Cost section's, drawn over the organisations' bills and split by organisation,
+and each row of the usage table links to the bill it was read from, which only
+the organisation's owners can open.
+
+The budgets table is each organisation's budgets as they are now, from its
+newest daily snapshot in the range: the product or SKU each limits, whether it
+covers the organisation, a repository or a cost center and which, the amount,
+whether GitHub stops the spending when it is reached, and whether anybody is
+alerted. GitHub keeps no history of a budget, so these rows are the only record
+of when one was raised or lowered. A budget deleted is gone from the table the
+day after in InfluxDB, PostgreSQL and Elasticsearch, which read the newest day,
+the last one too, since an organization left with none writes a row that says
+so;
+Graphite and Prometheus read each budget's newest value and keep it until the
+range passes it, or the exporter drops it a day later. Graphite shows the
+amount alone.
+
+Reads `gh_org`, `gh_org_policy`, `gh_org_app`, `gh_org_secret`,
+`gh_org_budget` and `gh_org_billing_usage`.
 
 ## Activity
 
@@ -462,22 +1038,55 @@ every legend under the chart and caps it at 35 per cent of the panel, whatever
 the panel asks for, and a legend placed beside the chart is drawn there as a
 column, one entry per line, that ended after seven entries on a phone; a list
 placed under the chart wraps, and at the height the pie has, the eleven types
-of a month all fit at 360 pixels.
+of a month all fit at 360 pixels. Each type is a slice in a color of its own
+and under its own name in every store: the query answers a row per type, and
+the panel makes each row a field, because Grafana colors a pie by field and a
+column of counts is one field, which drew every slice the same green. The
+legend writes each share to one decimal: Grafana writes it with the field's
+decimals, none unless set, and production's `other` slice of 22 events in
+7,329 over thirty days read "other 0%" on 2026-12-09, as though it were empty,
+where it is 0.3 %. A type of one event in several thousand, which
+Elasticsearch draws as a slice of its own, still reads 0.0 %.
 
 The last two panels are the mirror of the stars section: what this account
 starred rather than what was starred, by language and by project, dated when
-each star was given. Whether the projects are small or famous is a different
+each star was given. A repository GitHub detects no language in is left out
+of the languages, where it was a bar called (none) up to 2.11.0, the fourth of
+production's 98 stars. Whether the projects are small or famous is a different
 question from how many there are, so the second table carries their own star
-counts.
+counts. The Prometheus exporter keeps the language of each star and not its
+repository, so there the second table has a row per language, with the mean
+star count of the repositories starred in it.
 
-Reads `gh_event`, `gh_notification`, `gh_external_contribution` and
-`gh_star_given`.
+The table of work elsewhere carries the same number for the repositories the
+account contributed to: each one's star count at the newest sweep inside the
+range, from `gh_upstream_repo`, joined onto every item in the InfluxDB and
+PostgreSQL dashboards and beside every repository in the Prometheus one.
+Graphite and Elasticsearch cannot join two measurements in one panel and leave
+the column out, saying so. The `outbound` family writes that measurement since
+2.6.0, so a range with no row of it, which is every range before the upgrade,
+has an empty Stars column. Until the first `outbound` pass of 2.6.0 writes it,
+InfluxDB and PostgreSQL have no table to join and refuse the whole panel rather
+than leave the column empty, which
+[the troubleshooting page](/ghchronicle/reference/troubleshooting/#the-data-looks-wrong)
+covers. InfluxDB, PostgreSQL and Elasticsearch list each item once, from its
+newest row in the range, and Elasticsearch has no Opened column, since that
+date is the row's own less how long the item was open, a subtraction a bucket
+cannot make. Prometheus has a row per repository, and Graphite one per item and
+state, since the state is part of the path: an item seen open and then closed
+inside the range is two rows there.
+
+Reads `gh_event`, `gh_notification`, `gh_external_contribution`,
+`gh_upstream_repo` and `gh_star_given`.
 
 ## Inventory
 
 Code by language, the community profile score per repository, the repository
 table, the topics, the packages, the gists, and the container tags with the
-moment each was published.
+moment each was published. Under those, the repository settings, the Pages
+sites, the account keys, the social accounts, the configuration changes, the policy files, the
+Dependabot ecosystems, and the dependencies by licence, by ecosystem and as
+they changed.
 
 ![The Inventory section: code by language, the community profile table, the repository table with stars, forks, size, age and licence, the topics, packages and gists tables, the container tags published, the repository settings and account keys tables, dependencies by licence, the social accounts, configuration changes, policy files and Dependabot ecosystems tables, and dependencies by ecosystem and dependency changes](../../../assets/dashboards/inventory.png)
 
@@ -498,9 +1107,30 @@ the InfluxDB, PostgreSQL and Prometheus dashboards; Graphite and Elasticsearch
 cannot join two measurements in one panel and keep the API's flag, saying so.
 The settings table is the same idea for what a repository allows, and
 `codeowners_errors` is the entry in it that fails silently, since a broken
-CODEOWNERS file stops requesting reviews and says nothing. The account keys
+CODEOWNERS file stops requesting reviews and says nothing. "Pages sites" lists
+each repository's GitHub Pages site by how soon the certificate its visitors
+are served expires, every fault first, which a TLS handshake with the site's
+host reads, and Status is the verdict on it: valid, expiring under 14 days,
+where a 90-day certificate renewed thirty days ahead is two weeks late, renewal
+failing where visitors are served GitHub's own certificate and GitHub has
+stopped renewing it, or the reason a browser would refuse it. GitHub's
+certificate and its expiry sit beside it, and only Status flags a fault: a
+domain behind a proxy such as Cloudflare's is served the proxy's certificate,
+GitHub's renewal cannot reach it, and `bad_authz` there is expected, as it was
+on 2026-12-15 for the eleven sites under the account site's domain, served a
+valid certificate with 63 days left, while the same `bad_authz` on a site
+served GitHub's own certificate is renewal failing. A project site is served
+under the account site's domain, so one fault shows on every site under it.
+Prometheus and Elasticsearch draw Valid in its place, valid or invalid without
+the reason, and Serves GitHub's beside it, whether visitors get the
+certificate GitHub renews, and Graphite keeps the served days left alone. The account keys
 table is where an SSH key that has never been used shows up, and where the
-expiry of the key that signs every commit is written down.
+expiry of the key that signs every commit is written down; an SSH signing key
+is listed with neither, since GitHub serves no last use for one. Graphite,
+which draws each row from the days since use, lists only the SSH keys that have
+been used. The packages table and the container tags name each package's owner,
+the account or one of the organizations in `targets.orgs`, so one package name
+under two owners is two rows.
 
 The last panel is empty almost always, and that is the point: a row in
 "Configuration changes" means a repository was renamed,
@@ -509,8 +1139,9 @@ counts distinct `repo_id` values, which is the only way to tell a rename from a
 new repository, because GitHub publishes no rename history at all.
 
 Reads `gh_repo`, `gh_repo_language`, `gh_repo_community`, `gh_repo_topic`,
-`gh_repo_policy`, `gh_package`, `gh_package_version`, `gh_gist`, `gh_key`,
-`gh_social_account` and `gh_dependency_license`.
+`gh_repo_policy`, `gh_pages`, `gh_package`, `gh_package_version`, `gh_gist`, `gh_key`,
+`gh_social_account`, `gh_policy_file`, `gh_dependabot_ecosystem`,
+`gh_dependency`, `gh_dependency_license` and `gh_dependency_change`.
 
 ## Profile and sponsorship
 
@@ -545,8 +1176,14 @@ rearrangement would fork the series. The repository filter at the top of the
 dashboard does not reach that panel: a pin can be a gist, which is named by its
 hash and is in no repository the filter knows.
 
-The achievements are read once a day from the public profile page, because no
-API lists them. Next tier at is the community-observed threshold
+The achievements are read every hour from the public profile page, because no
+API lists them. The count behind Pair Extraordinaire, merged pull requests in
+public repositories with a co-authored commit, is a tally the state file keeps:
+each hourly pass adds the pull requests merged since the last day it covers,
+and the whole history is walked again once a week, which is when a count that
+went down, a repository made private or deleted, comes down in the table.
+Without a state file every start walks it whole. Next tier at is the
+community-observed threshold
 (Schweinepriester/github-profile-achievements) rather than a number GitHub
 publishes, so the last column says whether the profile page agrees with the
 tier the count implies; a row that disagrees is a rule the page contradicts,
@@ -564,20 +1201,26 @@ each of GitHub's fifteen independent rate limits over time, a table of all of
 them ordered by how much of each has been used, and under those two the row's
 own report on the sweep.
 
-![The collector itself section: the rate budget used per bucket over the range, and the table of every bucket with its limit, most used and lowest remaining, led by core at 3134 used of 5000 and 1866 left](../../../assets/dashboards/the-collector-itself.png)
+![The collector itself section: the rate budget used per bucket over the range, the table of every bucket with its limit, most used and lowest remaining, led by core at 2801 used of 5000 and 2199 left, the table of every family with its failures and why, led by deps with 6 not ready, and what failed and where, each row with its family, repository, reason and what GitHub said](../../../assets/dashboards/the-collector-itself.png)
 
 The chart shows only the buckets with more than thirty requests in them,
 because search has thirty a minute and would flatten the axis. Reading all of
 this costs nothing: `GET /rate_limit` is the one endpoint GitHub does not
 charge for. Without it, a family skipped because a bucket was spent looks
-exactly like a family with nothing to report.
+exactly like a family with nothing to report. Most used and Lowest remaining
+in the table are the extremes of the range, the most any reading spent and the
+least any had left, so a bucket spent an hour ago still says so after it has
+refilled; Graphite keeps the lowest remaining alone.
 
 "Every family" and "What failed, and where" are the two panels below them, and
 the capture above predates both. The first lists every collector that ran in
 the range, what stopped it where something did, how many sweeps it ran in and
-how many repositories it was asked about; a family with no row there did not run
-at all. The reason is a column of its own so that the two kinds of failure sort
-apart: a search budget spent twice a day is not the 502 that cost a repository
+the most repositories one of those sweeps asked it about, which for `commits`,
+`issueevents` and `issues` includes the repositories the
+[movement query](/ghchronicle/api/cost/#asking-first-what-moved) found nothing
+new in and the family left unread; a family with no row there did not run at
+all. The reason is a column of its own so that the two kinds of failure sort
+apart: a spent search budget is not the 502 that cost a repository
 its history, and a family that met both has a row for each. The second is one
 row per repository one collector could not collect, newest first, with what
 GitHub answered. An empty second table is the
@@ -633,47 +1276,71 @@ pretend.
   happened, so they draw the traffic of a particular Tuesday, the star curve
   since 2018 and the merge time of a pull request closed in July. The
   PostgreSQL set is the InfluxDB SQL translated, because the SQL sink writes
-  the same facts as tables.
+  the same facts as tables, and it compares text by its bytes as InfluxDB
+  does, so a list is in the same order in both whatever collation the
+  database was created with.
 - **Prometheus** stamps every sample at scrape time, so the exporter reduces
   the per-item rows to current values plus, for the counted measurements, a
   monotonic `_total` of distinct items seen since the exporter started.
   `increase()` over that is how the "per day" and "over the range" panels are
   answered.
 - **Graphite** keeps the dated points but has no rows: a table there is one
-  number per series reduced over the range, so a table that needs several
-  fields of one row keeps the column it is sorted by and says which it dropped,
-  and a boolean is not a metric there at all.
+  or two numbers per series reduced over the range, so a table that needs
+  several fields of one row keeps the numbers a row of it can carry and names
+  every column it drops, a string is not a metric there at all, and a boolean
+  is kept as 1 or 0 like any number.
 - **Elasticsearch** keeps the dated documents, so a per-item table is the
-  newest documents themselves and everything else is a bucket aggregation, on
-  the `.keyword` sub-field of each tag.
+  newest documents themselves, or the newest document of each item where an
+  item has several, and everything else is a bucket aggregation, on the
+  `.keyword` sub-field of each tag.
+
+Graphite and Elasticsearch share two limits the SQL stores do not have. Neither
+can join two measurements in one panel, so Work elsewhere has no Stars column
+there and the community profile keeps the API's issue template flag rather
+than the count of templates. And neither can ask about one window while reading
+another, so the archived repositories the default filter sets aside count on
+the Overview and in Every repository, ever from their rows of the last seven
+days, and a range that ended more than a week ago leaves them out.
+
+A chart or a bar chart the SQL stores fold, its busiest series named and the
+rest one called other, folds the same way in Graphite, and in Prometheus where
+the exporter holds the counts it would add up. Elasticsearch cannot, since a
+terms aggregation says nothing of the values it does not keep, and each panel
+there that draws every series says so.
 
 Each panel whose twin in another store is richer says so in one sentence of its
 description.
 
-## Twenty-four panels have no Prometheus answer at all
+## Twenty-nine panels have no Prometheus answer at all
 
 Top paths, the contribution calendar, the two commit punch cards and the two
 per-repository splits of the calendar, the largest pull requests, pull requests
 by author, the issues open the longest, the review debt, the slowest steps, the
-steps that fail, the workflows that never ran, the artifacts created over time,
-the commits that left the branch red, the latest discussions and the answers
-left elsewhere, release assets, what each asset gained, the oldest open alerts,
+jobs that passed on a re-run, the steps that fail, the workflows idle in the
+range, the artifacts created over time, the commits that left the branch red,
+the latest discussions and the answers left elsewhere, release assets, what
+each asset gained, the oldest open alerts, the security advisories, the
+advisories reported and the fixes sent for them, the premium requests by model,
 events by repository, the latest notifications, container tags and the
-configuration that changed. The exporter either skips the measurement, drops
-the identity the panel is about, or the panel is a join between two of them.
+configuration that changed. The exporter either skips the measurement, drops the
+identity the panel is about, or the panel is a join between two of them.
 
 Where failure output went is a text panel in every store, this one included:
 it is a note about where to look, not a query.
 
-Three of those are joins or set differences and have no answer in Graphite or
-Elasticsearch either, for the same reason: an aggregation runs inside one index
-or one tree, and these need two. The calendar has none in either for a
-different one: the grid needs the week along one axis and the weekday along
+Four of those have no answer in Graphite or Elasticsearch either. The idle
+workflows and the commits behind a red branch are joins of two measurements,
+and an aggregation runs inside one index or one tree; the jobs that passed on a
+re-run pair two attempts of one job inside a run, which neither can; and the
+configuration that changed counts the distinct settings of each repository,
+which neither store's functions do. The calendar has none in either for a
+different reason: the grid needs the week along one axis and the weekday along
 the other, and a date histogram or a summarize buckets by one interval. Each of
-the two loses a little more on its own account: Graphite the oldest open alerts
-and the latest notifications, because it stores numbers and not the strings
-those tables are made of, and Elasticsearch what each asset gained, which is
-the difference between the first and the last value of the range.
+the two loses a little more on its own account: Graphite the oldest open
+alerts, the three advisory tables and the latest notifications, because it
+stores numbers and not the strings those tables are made of, and Elasticsearch
+what each asset gained, which is the difference between the first and the last
+value of the range.
 
 They are still emitted, as text panels with the same title saying what they
 would show and why the store cannot, so the layouts stay identical.
